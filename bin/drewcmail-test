@@ -1,0 +1,97 @@
+#!/bin/sh
+# A TEST instance of drewcmail — separate from the dev pod you read your mail with: its own container
+# (drewcmail-test), port (http://localhost:8030), data (~/.local/share/drewcmail-test, ~/.config/drewcmail-test)
+# and Gmail account. It runs this working tree, so new features can be tried on a real (test) Gmail account:
+# the server from server/ (`restart` after changing it), the SPA from dist/ (`build`).
+#
+#   bin/drewcmail-test start      start it (builds dist/ first if there is none)
+#   bin/drewcmail-test stop       stop and remove the container (the data stays)
+#   bin/drewcmail-test restart    restart it — after a change under server/
+#   bin/drewcmail-test build      rebuild the SPA (dist/) — after a change under src/; reload the page
+#   bin/drewcmail-test status     is it running, and what is it doing
+#   bin/drewcmail-test logs       follow its log
+#   bin/drewcmail-test sh         a shell in it (notmuch, gmi, mbsync)
+#   bin/drewcmail-test seed [EMAIL [--only RE]] put the test fixtures (invitations, a newsletter, …) into the test Gmail
+#                                 account, through the Gmail API with the sign-in the app saved — once: it adds copies
+#   bin/drewcmail-test password   the test account's password, from the homelab machine secrets (kp; never prompts)
+#   bin/drewcmail-test reset      stop it and delete its data (asks first) — signing in again is needed after
+#
+# Connecting the test Gmail account: start, open http://localhost:8030 → Accounts → Gmail, sign in with the
+# test account. The sign-in (an OAuth refresh token) is saved where the app keeps it:
+# ~/.local/share/drewcmail-test/mail/gmail/<address>/.credentials.gmailieer.json, mode 0600 — never in the repo.
+# The test account: $TEST_ACCOUNT (drewcmail8@gmail.com); its password is the homelab machine secret
+# drewcmail/test-gmail-password (~/src/homelab/secrets/README.md), stored with
+#   <producer> | kp put drewcmail test-gmail-password ADDRESS https://accounts.google.com
+# Not the desktop keyring (Passwords.kdbx is the owner's only).
+# Ports/dirs: TEST_BIND, TEST_MAIL_DIR, TEST_CONFIG_DIR. TEST_GMI: another lieer wrapper than container/gmi (to try
+# a change to it here first — the dev pod mounts container/gmi, so a change there reaches real mail at once).
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# TEST_SRC: run another source tree (a copy with server/ changes, while the dev pod — which restarts on a
+# save under this tree's server/ — must not restart); its node_modules come from this one
+SRC=${TEST_SRC:-$ROOT}
+NAME=drewcmail-test
+IMAGE=${IMAGE:-localhost/drewcmail}
+BIND=${TEST_BIND:-127.0.0.1:8030}
+MAIL_DIR=${TEST_MAIL_DIR:-$HOME/.local/share/drewcmail-test/mail}
+CONFIG_DIR=${TEST_CONFIG_DIR:-$HOME/.config/drewcmail-test}
+URL=http://$BIND
+ACCOUNT=${TEST_ACCOUNT:-drewcmail8@gmail.com}
+BUN=$ROOT/node_modules/.bin/bun
+
+running() { [ "$(podman inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = true ]; }
+wait_up() {
+  printf '%s' "$1"
+  for _ in $(seq 60); do curl -sf "$URL/api/sync" > /dev/null && { echo; echo "up: http://localhost:${BIND##*:}"; return; }; printf .; sleep 1; done
+  echo; echo "not answering: bin/drewcmail-test logs"; exit 1
+}
+
+case "${1:-}" in
+  start)
+    if running; then echo "$NAME is running: http://localhost:${BIND##*:}"; exit 0; fi
+    podman image exists "$IMAGE" || { echo "no image $IMAGE — make image"; exit 1; }
+    [ -f "$SRC/dist/index.html" ] || (cd "$ROOT" && pnpm build)
+    mkdir -p "$MAIL_DIR" "$CONFIG_DIR"
+    podman rm -f "$NAME" > /dev/null 2>&1 || true
+    # the working tree at /app (the server and dist/ from here), like the sandbox — but data that stays
+    podman run -d --name "$NAME" --userns=keep-id:uid=1000,gid=1000 \
+      -v "$SRC:/app:z" $([ "$SRC" != "$ROOT" ] && echo "-v $ROOT/node_modules:/app/node_modules:z") \
+      -v "$ROOT/container/entrypoint.sh:/usr/local/bin/drewcmail-entrypoint:ro,z" \
+      -v "${TEST_GMI:-$ROOT/container/gmi}:/usr/local/bin/gmi:ro,z" \
+      -v "$MAIL_DIR:/mail:Z" -v "$CONFIG_DIR:/config:Z" \
+      -e SYNC_INTERVAL="${SYNC_INTERVAL:-300}" \
+      -p "$BIND:8025" "$IMAGE" > /dev/null
+    wait_up "starting $NAME"
+    ;;
+  stop) podman rm -f "$NAME" > /dev/null 2>&1 && echo "$NAME stopped" || echo "$NAME was not running" ;;
+  restart)
+    running || { echo "$NAME is not running: start it"; exit 1; }
+    podman restart "$NAME" > /dev/null
+    wait_up "restarting $NAME"
+    ;;
+  build) (cd "$ROOT" && pnpm build) && echo "built — reload http://localhost:${BIND##*:}" ;;
+  status)
+    if ! running; then echo "$NAME: not running"; exit 0; fi
+    echo "$NAME: running on http://localhost:${BIND##*:}"
+    "$BUN" "$ROOT/test/activity.ts" "$URL" || true
+    ;;
+  logs) exec podman logs -f "$NAME" ;;
+  sh) exec podman exec -it "$NAME" sh ;;
+  seed)
+    email=${2:-$ACCOUNT}
+    creds="$MAIL_DIR/gmail/$email/.credentials.gmailieer.json"
+    [ -f "$creds" ] || { echo "$email is not signed in: http://localhost:${BIND##*:} → Accounts → Gmail"; exit 1; }
+    shift 2 2>/dev/null || shift
+    exec "$BUN" "$ROOT/test/gmail-seed.ts" "$creds" "$@"
+    ;;
+  password) "$HOME/.local/bin/kp" get drewcmail test-gmail-password && echo ;;
+  reset)
+    printf 'delete %s and %s (the test instance'"'"'s mail and sign-in)? [y/N] ' "$MAIL_DIR" "$CONFIG_DIR"
+    read -r yes; [ "$yes" = y ] || exit 1
+    podman rm -f "$NAME" > /dev/null 2>&1 || true
+    podman unshare rm -rf "$MAIL_DIR" "$CONFIG_DIR"
+    echo "deleted"
+    ;;
+  *) sed -n '2,/^[^#]/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

@@ -1,0 +1,11 @@
+#!/bin/sh
+# A stand-in for lieer's gmi in the sandbox (make -C test up FAKE_GMAIL=1): logs each run to /config/gmi.log
+# ("<epoch> start|end <push|pull> <account>") and takes a while — pushes FAKE_PUSH_SECONDS (8), pulls
+# FAKE_PULL_SECONDS (1) — so the order of the queue (mail.ts exclusive) can be watched without Google.
+acct=$(echo "$@" | sed 's/.*-C [^ ]*gmail\/\([^ ]*\).*/\1/')
+echo "$(date +%s) start $1 $acct" >> /config/gmi.log
+case "$1" in
+  push) sleep "${FAKE_PUSH_SECONDS:-8}" ;;
+  pull) sleep "${FAKE_PULL_SECONDS:-1}" ;;
+esac
+echo "$(date +%s) end   $1 $acct" >> /config/gmi.log

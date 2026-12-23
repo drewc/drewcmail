@@ -1,0 +1,35 @@
+// make -C test cdp SCRIPT=test/cdp/attachments.js — the paperclip's list: in the thread list (the newsletter:
+// logo + PDF) and on a collapsed message; a download link per file. Expects fixtures (make -C test up).
+const base = process.env.SANDBOX_URL ?? 'http://127.0.0.1:8098'
+await go(`${base}/#q=${encodeURIComponent('subject:"Autumn sale"')}`)
+const clip = async () => ev(`const h = $$('mail-thread-list')[0].shadowRoot.querySelector('mail-attachments-hover').shadowRoot.querySelector('button')
+  const r = h.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }`)
+let p = await clip()
+await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y })
+await sleep(1200)
+log('thread list:', await ev(`return [...$$('mail-attachments-hover')[0].shadowRoot.querySelectorAll('[role=dialog] a')].map(a => a.textContent.replace(/\\s+/g, ' ').trim() + ' → ' + a.getAttribute('href'))`))
+await shot('attachments-list')
+// the pointer moves into the list: it stays open
+const a = await ev(`const r = $$('mail-attachments-hover')[0].shadowRoot.querySelector('[role=dialog] a').getBoundingClientRect(); return { x: r.x + 20, y: r.y + 8 }`)
+await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: a.x, y: a.y }); await sleep(500)
+log('still open inside the list:', await ev(`return !!$$('mail-attachments-hover')[0].shadowRoot.querySelector('[role=dialog]')`))
+await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 5, y: 700 }); await sleep(600)
+log('closed after leaving:', !(await ev(`return !!$$('mail-attachments-hover')[0].shadowRoot.querySelector('[role=dialog]')`)))
+// a download is what the server sends: the file, as an attachment
+const href = await ev(`return $$('mail-attachments-hover')[0] && (await (async () => { $$('mail-attachments-hover')[0].shadowRoot.querySelector('button').click(); await new Promise(r => setTimeout(r, 300)); return [...$$('mail-attachments-hover')[0].shadowRoot.querySelectorAll('[role=dialog] a')].map(a => a.getAttribute('href')).pop() })())`)
+const res = await fetch(base + href)
+log('download', href, res.status, res.headers.get('content-type'), res.headers.get('content-disposition'))
+
+// a collapsed message's paperclip: the report thread (Alice's mail with three files is read, so it is collapsed)
+await go(`${base}/#q=${encodeURIComponent('subject:"Quarterly report"')}`)
+await ev(`$$('mail-thread-list')[0].shadowRoot.querySelector('li').click()`)
+await sleep(1500)
+p = await ev(`const h = $$('mail-message').map(m => m.shadowRoot.querySelector('mail-attachments-hover')).find(Boolean)
+  const r = h.shadowRoot.querySelector('button').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }`)
+await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y })
+await sleep(800)
+log('collapsed message:', await ev(`const h = $$('mail-message').map(m => m.shadowRoot.querySelector('mail-attachments-hover')).find(Boolean)
+  return [...h.shadowRoot.querySelectorAll('[role=dialog] a')].map(a => a.textContent.replace(/\\s+/g, ' ').trim())`))
+log('clicking the paperclip does not open the message:', await ev(`const m = $$('mail-message').find(m => m.shadowRoot.querySelector('mail-attachments-hover'))
+  m.shadowRoot.querySelector('mail-attachments-hover').shadowRoot.querySelector('button').click(); await new Promise(r => setTimeout(r, 300)); return !m.open`))
+await shot('attachments-message')

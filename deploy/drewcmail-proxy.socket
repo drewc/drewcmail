@@ -1,0 +1,12 @@
+# gimmy → ekube: the dev pod's server (127.0.0.1:8026) on gimmy's NetBird address, for Caddy on ekube
+# (mail.drewc.ca, mail.lan). NetBird peers only: the LAN cannot reach it. Install: make proxy-install
+[Unit]
+Description=drewcmail on the NetBird address, for ekube's Caddy
+
+[Socket]
+ListenStream=100.66.220.23:8027
+# wt0 may come up after the user manager
+FreeBind=true
+
+[Install]
+WantedBy=sockets.target

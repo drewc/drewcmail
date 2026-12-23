@@ -19,8 +19,39 @@ export const addressOf = (addr = '') => (addr.match(/<([^>]*)>/)?.[1] ?? addr).t
 export const formatAddress = ({ email, name }: { email: string; name: string }) =>
   !name ? email : /^[\p{L}\p{N} .'-]+$/u.test(name) ? `${name} <${email}>` : `"${name.replace(/["\\]/g, '\\$&')}" <${email}>`
 
+/** a To/Cc field's text → its addresses: split at commas and semicolons outside quotes */
+export function splitAddresses(value = ''): string[] {
+  const out: string[] = []
+  let quoted = false, start = 0
+  for (let i = 0; i <= value.length; i++) {
+    if (value[i] === '"') quoted = !quoted
+    else if (i === value.length || (!quoted && (value[i] === ',' || value[i] === ';'))) {
+      const a = value.slice(start, i).trim()
+      if (a) out.push(a)
+      start = i + 1
+    }
+  }
+  return out
+}
+
 /** "Jane Doe <jane@example.com>" → "Jane Doe" */
 export const displayName = (addr = '') => addr.replace(/<[^>]*>/, '').replace(/"/g, '').trim() || addr
+
+/** what a tag change did, for its toast: "Archived", "Moved to Trash", "Added label work" */
+export function tagChangeText(add: string[], remove: string[]): string {
+  const a = new Set(add), r = new Set(remove)
+  if (a.has('deleted')) return 'Moved to Trash'
+  if (a.has('spam')) return 'Marked as spam'
+  if (r.has('spam')) return 'Marked as not spam'
+  if (a.has('inbox')) return 'Moved to Inbox'
+  if (r.has('inbox') && !add.length && remove.length === 1) return 'Archived'
+  if (a.has('flagged') && add.length === 1 && !remove.length) return 'Starred'
+  if (r.has('flagged') && remove.length === 1 && !add.length) return 'Unstarred'
+  if (a.has('unread') && add.length === 1 && !remove.length) return 'Marked unread'
+  if (r.has('unread') && remove.length === 1 && !add.length) return 'Marked read'
+  const said = [add.length ? `added ${add.join(', ')}` : '', remove.length ? `removed ${remove.join(', ')}` : ''].filter(Boolean).join('; ')
+  return said ? said[0].toUpperCase() + said.slice(1) : 'Done'
+}
 
 /** tags the UI shows as state, not as labels */
 export const HIDDEN_TAGS = new Set(['unread', 'inbox', 'attachment', 'replied', 'signed', 'encrypted', 'flagged', 'sent', 'passed', 'new', 'important'])

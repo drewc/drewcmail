@@ -4,6 +4,7 @@ import * as gmail from './gmail.ts'
 import * as imap from './imap.ts'
 import * as proton from './proton.ts'
 import * as filters from './filters.ts'
+import * as calendar from './calendar.ts'
 import * as activity from './activity.ts'
 import { BadRequest } from './notmuch.ts'
 
@@ -71,6 +72,8 @@ export function sync({ fetch = true } = {}): Promise<SyncState> {
       await activity.track('Filters (afew)', () => filters.runNew())
         .catch(e => { errors.push(`filters: ${(e as Error).message}`); return false })
       await notmuch.doneNew()
+      // calendar subscriptions (ICS feeds) come again with the mail
+      if (fetch) await calendar.refreshAll().catch(e => errors.push(`calendars: ${(e as Error).message}`))
     } catch (e) { errors.push((e as Error).message) }
     Object.assign(syncState, { running: false, last: new Date().toISOString(), ok: !errors.length, error: errors.join('\n') || undefined })
     current = null
@@ -79,6 +82,13 @@ export function sync({ fetch = true } = {}): Promise<SyncState> {
     return { ...syncState }
   }, { urgent: true })
   return current
+}
+
+/** the user's choice for Gmail conflicts: written between gmi runs (they read and write the same file), then a sync carries it out */
+export async function resolveConflicts(email: string, gids: string[] | 'all', keep: 'here' | 'gmail') {
+  const n = await exclusive('Resolving Gmail conflicts', () => gmail.resolve(email, gids, keep), { urgent: true })
+  void sync()
+  return { resolved: n }
 }
 
 let pushTimer: NodeJS.Timeout | undefined

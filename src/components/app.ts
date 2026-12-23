@@ -3,12 +3,15 @@ import { customElement, state, query } from 'lit/decorators.js'
 import { repeat } from 'lit/directives/repeat.js'
 import { BaseElement, fa } from './base.ts'
 import { api, threadQuery } from '../api.ts'
-import type { Activity, Draft, Identity, SyncState, ThreadSummary } from '../types.ts'
+import type { Activity, Attachment, Draft, Identity, SyncState, ThreadSummary } from '../types.ts'
 import './sidebar.ts'
 import './thread-list.ts'
 import './thread-view.ts'
 import './compose.ts'
 import './accounts.ts'
+import './conflicts.ts'
+import './calendar.ts'
+import './drafts.ts'
 import './filters.ts'
 import type { ThreadView } from './thread-view.ts'
 
@@ -37,7 +40,9 @@ const DEFAULT_QUERY = 'tag:inbox'
 /** where we are lives in the hash: #q=<notmuch query>&t=<thread id> */
 const readHash = () => {
   const p = new URLSearchParams(location.hash.slice(1))
-  return { q: p.get('q') ?? DEFAULT_QUERY, t: p.get('t') }
+  const cal = p.get('cal')
+  const view = cal === 'day' || cal === 'week' || cal === 'month' ? cal as 'day' | 'week' | 'month' : null
+  return { q: p.get('q') ?? DEFAULT_QUERY, t: p.get('t'), cal: view, d: p.get('d') ?? '', drafts: p.has('drafts') }
 }
 const writeHash = (q: string, t: string | null) => {
   const p = new URLSearchParams({ q })
@@ -58,11 +63,16 @@ const writeHash = (q: string, t: string | null) => {
 export class MailApp extends BaseElement {
   @state() private q = DEFAULT_QUERY
   @state() private threadId: string | null = null
+  /** #cal=week&d=…: the calendar instead of the mail */
+  @state() private calendar: { view: 'day' | 'week' | 'month'; date: string } | null = null
   @state() private results: ThreadSummary[] = []
   @state() private more = false
   @state() private loading = false
   @state() private error = ''
-  @state() private drafts: { key: number; draft: Draft }[] = []
+  /** the compose windows; id = the saved draft's (server/drafts.ts) */
+  @state() private drafts: { key: number; id: string; draft: Draft; attachments?: Attachment[]; minimised?: boolean; restored?: boolean; raise?: number }[] = []
+  /** #drafts: the Drafts folder instead of the mail */
+  @state() private draftsView = false
   @state() private identities: Identity[] = []
   /** a newer build's entry script, when there is one to offer; `declined` is the one the user said Not now to */
   @state() private newVersion: string | null = null
@@ -74,8 +84,18 @@ export class MailApp extends BaseElement {
   private versionTimer?: number
   @state() private sync: SyncState = { running: false }
   @state() private toast = ''
+  /** the toast's Undo (an /api/undo token); `lastUndo` stays for the z key until the next change */
+  @state() private toastUndo?: string
+  private lastUndo?: string
   @state() private cursor = -1
   @state() private showAccounts = false
+  /** Gmail conflicts waiting for a choice (from /api/activity); the popup shows while there are, unless put off */
+  @state() private conflicts = 0
+  @state() private conflictsLater = 0
+  /** below md the sidebar is a drawer, opened by the ☰ button */
+  @state() private drawer = false
+  /** the inbox's unread count (the sidebar's), for the ☰ badge while the sidebar is hidden */
+  @state() private inboxUnread = 0
   /** the filters dialog: closed, or open (on a new filter for mail like `thread`) */
   @state() private showFilters: null | { thread?: string } = null
 
@@ -91,17 +111,20 @@ export class MailApp extends BaseElement {
     window.addEventListener('keydown', this.onKey)
     this.addEventListener('search', e => writeHash((e as CustomEvent<{ q: string }>).detail.q, null))
     this.addEventListener('open-thread', e => this.open((e as CustomEvent<{ id: string }>).detail.id))
-    this.addEventListener('compose', e => this.compose((e as CustomEvent<Draft>).detail ?? {}))
+    this.addEventListener('compose', e => { this.drawer = false; this.compose((e as CustomEvent<Draft>).detail ?? {}) })
+    this.addEventListener('open-draft', e => this.openDraft((e as CustomEvent<{ id: string }>).detail.id))
+    this.addEventListener('inbox-unread', e => { this.inboxUnread = (e as CustomEvent<number>).detail })
     this.addEventListener('changed', () => this.refresh())
-    this.addEventListener('toast', e => this.say((e as CustomEvent<{ text: string }>).detail.text))
+    this.addEventListener('toast', e => { const d = (e as CustomEvent<{ text: string; undo?: string }>).detail; this.say(d.text, d.undo) })
     this.addEventListener('sync', () => this.runSync())
-    this.addEventListener('accounts', () => { this.showAccounts = true })
-    this.addEventListener('filters', e => { this.showFilters = (e as CustomEvent<{ thread?: string }>).detail ?? {} })
+    this.addEventListener('accounts', () => { this.drawer = false; this.showAccounts = true })
+    this.addEventListener('filters', e => { this.drawer = false; this.showFilters = (e as CustomEvent<{ thread?: string }>).detail ?? {} })
     // an account was added: its first sync is running on the server
     this.addEventListener('sync-started', () => { this.sync = { ...this.sync, running: true }; setTimeout(() => this.pollSync(), 1000) })
     this.onHash()
     this.finishOAuth()
     this.loadIdentities()
+    this.restoreDrafts()
     this.pollActivity()
     window.addEventListener('click', this.closeActivity)
     if (ENTRY) {
@@ -128,7 +151,8 @@ export class MailApp extends BaseElement {
     clearTimeout(this.activityTimer)
     if (document.visibilityState === 'visible' || this.showActivity) {
       try {
-        const { activity, sync } = await api.activity()
+        const { activity, sync, conflicts } = await api.activity()
+        this.conflicts = conflicts ?? 0
         const finished = this.sync.running && !sync.running
         this.activity = activity
         this.sync = sync
@@ -158,8 +182,9 @@ export class MailApp extends BaseElement {
            @keydown=${(e: KeyboardEvent) => { if (e.key === 'Escape') this.closeActivity() }}
            class="absolute top-full right-0 z-50 mt-2 w-96 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-200 bg-white p-3 text-sm shadow-xl dark:border-slate-700 dark:bg-slate-800">
         ${this.activity.length ? html`
+          <!-- newest first: the server lists them in the order they began -->
           <ul class="space-y-2">
-            ${this.activity.map(a => html`
+            ${[...this.activity].reverse().map(a => html`
               <li class="flex gap-2.5">
                 <i class="${a.waiting ? fa('hourglass-half') : `${fa('spinner')} fa-spin`} mt-0.5 w-4 text-center text-slate-400"></i>
                 <div class="min-w-0 flex-1">
@@ -197,7 +222,7 @@ export class MailApp extends BaseElement {
           </h2>
           <p id="reload-text" class="text-sm text-slate-600 dark:text-slate-400">
             Reload now to use it?
-            ${drafts ? html`<b class="text-amber-700 dark:text-amber-400">Your ${drafts === 1 ? 'open draft is' : `${drafts} open drafts are`} not saved and will be lost.</b>` : ''}
+            ${drafts ? html`${drafts === 1 ? 'Your open draft is' : `Your ${drafts} open drafts are`} saved and will open again.` : ''}
           </p>
           <div class="mt-4 flex justify-end gap-2">
             <button class="rounded-lg px-4 py-1.5 text-sm hover:bg-slate-100 dark:hover:bg-slate-700" @click=${this.declineReload}>Not now</button>
@@ -268,7 +293,12 @@ export class MailApp extends BaseElement {
   }
 
   private onHash = () => {
-    const { q, t } = readHash()
+    this.drawer = false   // a folder or label was picked in the drawer
+    const { q, t, cal, d, drafts } = readHash()
+    this.draftsView = drafts
+    if (drafts) { this.calendar = null; return }
+    if (cal) { this.calendar = { view: cal, date: d }; return }
+    this.calendar = null
     const newSearch = q !== this.q || !this.results.length
     this.q = q
     this.threadId = t
@@ -279,7 +309,26 @@ export class MailApp extends BaseElement {
   private open(id: string | null) { writeHash(this.q, id) }
 
   private draftKey = 0
-  private compose(draft: Draft) { this.drafts = [...this.drafts, { key: ++this.draftKey, draft }] }
+  private compose(draft: Draft) { this.drafts = [...this.drafts, { key: ++this.draftKey, id: crypto.randomUUID(), draft }] }
+
+  /** a saved draft into a compose window — or, if it is open already, that window up */
+  private async openDraft(id: string, minimised = false) {
+    const open = this.drafts.find(d => d.id === id)
+    if (open) { this.drafts = this.drafts.map(d => d === open ? { ...d, raise: Date.now() } : d); return }
+    try {
+      const saved = await api.draft(id)
+      if (this.drafts.some(d => d.id === id)) return
+      this.drafts = [...this.drafts, { key: ++this.draftKey, id, draft: saved.draft, attachments: saved.attachments ?? [], minimised, restored: true }]
+      if (!minimised) await api.draftOpen(id, true)
+    } catch (e) { this.say((e as Error).message) }
+  }
+
+  /** after a reload: the drafts that were open in a window come back, minimised */
+  private async restoreDrafts() {
+    try {
+      for (const d of (await api.drafts()).filter(d => d.open).reverse()) await this.openDraft(d.id, true)
+    } catch { /* the Drafts folder still has them */ }
+  }
 
   private async load(append = false) {
     const seq = ++this.searchSeq
@@ -322,10 +371,24 @@ export class MailApp extends BaseElement {
     }
   }
 
-  private say(text: string) {
+  /** a toast; with `undo`, an Undo button (and z) that reverses that change */
+  private say(text: string, undo?: string) {
     this.toast = text
+    this.toastUndo = undo
+    if (undo) this.lastUndo = undo
     clearTimeout(this.toastTimer)
-    this.toastTimer = window.setTimeout(() => { this.toast = '' }, 5000)
+    this.toastTimer = window.setTimeout(() => { this.toast = ''; this.toastUndo = undefined }, undo ? 10000 : 5000)
+  }
+
+  private async undo(token = this.lastUndo) {
+    if (!token) { this.say('Nothing to undo'); return }
+    if (token === this.lastUndo) this.lastUndo = undefined
+    this.toastUndo = undefined
+    try {
+      await api.undo(token)
+      this.say('Undone')
+      await this.refresh()
+    } catch (e) { this.say((e as Error).message) }
   }
 
   /** tag the selected thread (or the one under the cursor) */
@@ -333,8 +396,8 @@ export class MailApp extends BaseElement {
     const id = this.threadId ?? this.results[this.cursor]?.thread
     if (!id) return
     try {
-      await api.tag(threadQuery(id), add, remove)
-      this.say(label)
+      const r = await api.tag(threadQuery(id), add, remove)
+      this.say(label, r.undo)
       await this.refresh()
     } catch (e) { this.say((e as Error).message) }
   }
@@ -379,7 +442,9 @@ export class MailApp extends BaseElement {
       'U': () => this.tagCurrent(['unread'], [], 'Marked unread'),
       'I': () => this.tagCurrent([], ['unread'], 'Marked read'),
       'g': () => this.runSync(),
+      'z': () => this.undo(),
     }
+    if (e.key === 'Escape' && this.drawer) { e.preventDefault(); this.drawer = false; return }
     const act = actions[e.key]
     if (act) { e.preventDefault(); act() }
   }
@@ -395,6 +460,12 @@ export class MailApp extends BaseElement {
     return html`
       <div class="flex h-dvh flex-col bg-slate-50 text-slate-800 dark:bg-slate-900 dark:text-slate-200">
         <header class="flex items-center gap-3 border-b border-slate-200 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-800">
+          <button title="Folders, labels and accounts" aria-label="Open the sidebar" aria-expanded=${this.drawer}
+                  @click=${() => { this.drawer = !this.drawer }}
+                  class="relative -mr-1 rounded-lg px-2.5 py-1.5 text-slate-600 hover:bg-slate-100 md:hidden dark:text-slate-300 dark:hover:bg-slate-700">
+            <i class="${fa('bars')} text-lg"></i>
+            ${this.inboxUnread ? html`<span class="absolute -top-0.5 -right-0.5 min-w-4 rounded-full bg-sky-600 px-1 text-center text-[10px] leading-4 font-semibold text-white">${this.inboxUnread > 99 ? '99+' : this.inboxUnread}</span>` : ''}
+          </button>
           <a href="#q=tag%3Ainbox" class="flex items-center gap-2 font-semibold text-sky-700 dark:text-sky-400">
             <i class="${fa('envelope-open-text')} text-xl"></i><span class="hidden sm:inline">drewcmail</span>
           </a>
@@ -412,15 +483,21 @@ export class MailApp extends BaseElement {
             </button>
             ${this.showActivity ? this.renderActivity() : ''}
           </div>
-          <button title="Accounts" @click=${() => { this.showAccounts = true }}
-                  class="rounded-lg px-2.5 py-1.5 text-slate-500 hover:bg-slate-100 md:hidden dark:hover:bg-slate-700">
-            <i class="${fa('user-gear')}"></i>
-          </button>
         </header>
 
         <div class="flex min-h-0 flex-1">
-          <mail-sidebar class="hidden w-56 shrink-0 md:block" .q=${this.q}></mail-sidebar>
+          <!-- md and up: a column; below: a drawer over the page (☰), the same element so its counts stay -->
+          ${this.drawer ? html`
+            <div class="fixed inset-0 z-40 bg-slate-900/40 md:hidden" @click=${() => { this.drawer = false }}></div>
+            <button title="Close" aria-label="Close the sidebar" @click=${() => { this.drawer = false }}
+                    class="fixed top-2 left-[17rem] z-50 rounded-full bg-white px-2.5 py-1.5 text-slate-600 shadow md:hidden dark:bg-slate-800 dark:text-slate-300">
+              <i class="${fa('xmark')}"></i></button>` : ''}
+          <mail-sidebar .q=${this.calendar || this.draftsView ? '' : this.q} ?calendar=${!!this.calendar} ?drafts=${this.draftsView}
+                        class="${this.drawer ? 'fixed inset-y-0 left-0 z-50 block w-64 bg-slate-50 shadow-2xl dark:border-r dark:border-slate-700 dark:bg-slate-900' : 'hidden'}
+                               md:static md:z-auto md:block md:w-56 md:shrink-0 md:bg-transparent md:shadow-none"></mail-sidebar>
 
+          ${this.draftsView ? html`<mail-drafts class="min-w-0 flex-1"></mail-drafts>` : this.calendar ? html`
+            <mail-calendar class="min-w-0 flex-1" .view=${this.calendar.view} .date=${this.calendar.date} .identities=${this.identities}></mail-calendar>` : html`
           <section class="${narrowThread} min-w-0 flex-1 flex-col border-r border-slate-200 lg:max-w-md lg:flex-none lg:basis-md dark:border-slate-700">
             <mail-thread-list class="min-h-0 flex-1" .results=${this.results} .selected=${this.threadId} .cursor=${this.cursor}
                               .loading=${this.loading} .more=${this.more} .error=${this.error} .q=${this.q}
@@ -433,14 +510,15 @@ export class MailApp extends BaseElement {
               : html`<div class="m-auto text-center text-slate-400">
                   <i class="${fa('inbox')} mb-3 text-5xl"></i>
                   <p>Select a conversation</p>
-                  <p class="mt-4 text-xs">j/k move · o open · e archive · r reply · a reply all · c compose · / search</p>
+                  <p class="mt-4 text-xs">j/k move · o open · e archive · r reply · a reply all · c compose · / search · z undo</p>
                 </div>`}
-          </main>
+          </main>`}
         </div>
 
         <div class="pointer-events-none fixed right-4 bottom-4 z-40 flex flex-col items-end gap-3">
-          ${repeat(this.drafts, d => d.key, ({ key, draft }) => html`
-            <mail-compose class="pointer-events-auto" .draft=${draft} .identities=${this.identities}
+          ${repeat(this.drafts, d => d.key, ({ key, id, draft, attachments, minimised, restored, raise }) => html`
+            <mail-compose class="pointer-events-auto" .draft=${draft} .identities=${this.identities} .draftId=${id}
+                          .savedAttachments=${attachments ?? []} ?startMinimised=${!!minimised} ?restored=${!!restored} .raise=${raise ?? 0}
                           @close=${() => { this.drafts = this.drafts.filter(d => d.key !== key) }}></mail-compose>`)}
         </div>
 
@@ -450,9 +528,15 @@ export class MailApp extends BaseElement {
 
         ${this.newVersion ? this.renderReload() : ''}
 
+        ${this.conflicts && this.conflicts !== this.conflictsLater ? html`
+          <mail-conflicts @close=${() => { this.conflictsLater = this.conflicts }}
+                          @changed=${() => this.refresh()}></mail-conflicts>` : ''}
+
         ${this.toast ? html`
           <div role="status" class="fixed bottom-4 left-4 z-50 rounded-lg bg-slate-800 px-4 py-2 text-sm text-white shadow-lg dark:bg-slate-200 dark:text-slate-900">
             ${this.toast}
+            ${this.toastUndo ? html`<button class="ml-3 font-semibold text-sky-300 hover:underline dark:text-sky-700" title="Undo (z)"
+                                            @click=${() => this.undo(this.toastUndo)}>Undo</button>` : ''}
           </div>` : ''}
       </div>
     `

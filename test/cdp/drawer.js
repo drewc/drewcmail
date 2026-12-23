@@ -1,0 +1,21 @@
+// make -C test cdp SCRIPT=test/cdp/drawer.js — below md the sidebar is a drawer: ☰ (with the inbox unread badge),
+// picking a label closes it, Escape closes it; light and dark, at phone width. Expects fixtures (make -C test up).
+await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 800, deviceScaleFactor: 1, mobile: true })
+await go(`${process.env.SANDBOX_URL}/#q=tag%3Ainbox`)
+await shot('drawer-closed')
+const b = await ev(`const b = $$('mail-app')[0].shadowRoot.querySelector('button[aria-label="Open the sidebar"]'); const r = b.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2, badge: b.textContent.trim() }`)
+log('☰ badge:', b.badge)
+await click(b.x, b.y)
+await sleep(400)
+await shot('drawer-open')
+// pick a label: the drawer closes and the list shows it
+await ev(`[...$$('mail-sidebar')[0].shadowRoot.querySelectorAll('a')].find(a => a.textContent.trim().startsWith('work')).click()`)
+await sleep(1200)
+log('after picking work:', await ev(`return { drawer: $$('mail-app')[0].shadowRoot.querySelector('button[aria-label="Open the sidebar"]').getAttribute('aria-expanded'), q: decodeURIComponent(location.hash) }`))
+await click(b.x, b.y); await sleep(300); await press('Escape'); await sleep(300)
+log('after Escape:', await ev(`return $$('mail-app')[0].shadowRoot.querySelector('button[aria-label="Open the sidebar"]').getAttribute('aria-expanded')`))
+await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] })
+await go(`${process.env.SANDBOX_URL}/#q=tag%3Ainbox`)
+await click(b.x, b.y); await sleep(400)
+await shot('drawer-dark')
+await send('Emulation.clearDeviceMetricsOverride')

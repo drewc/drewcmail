@@ -4,12 +4,16 @@ import path from 'node:path'
 import { timingSafeEqual } from 'node:crypto'
 import * as notmuch from './notmuch.ts'
 import { BadRequest } from './notmuch.ts'
-import { schedulePush, send, sync, syncState, type Outgoing } from './mail.ts'
+import { resolveConflicts, schedulePush, send, sync, syncState, type Outgoing } from './mail.ts'
 import * as gmail from './gmail.ts'
 import * as imap from './imap.ts'
 import * as proton from './proton.ts'
 import * as filters from './filters.ts'
+import * as calendar from './calendar.ts'
 import * as activity from './activity.ts'
+import * as unsubscribe from './unsubscribe.ts'
+import * as contacts from './contacts.ts'
+import * as drafts from './drafts.ts'
 import { ExecError } from './exec.ts'
 
 /**
@@ -92,6 +96,12 @@ route('GET', '/api/thread/:id', (req) => notmuch.showThread(req.params.id))
 route('GET', '/api/message/:id/reply', (req) =>
   notmuch.reply(req.params.id, req.url_.searchParams.get('to') === 'sender' ? 'sender' : 'all'))
 
+route('GET', '/api/message/:id/unsubscribe', (req) => unsubscribe.info(req.params.id))
+route('POST', '/api/message/:id/unsubscribe', async (req) => {
+  await readJson(req)
+  return unsubscribe.unsubscribe(req.params.id, m => send(m))
+})
+
 route('GET', '/api/message/:id/raw', async (req, res) => {
   const raw = await notmuch.messageRaw(req.params.id)
   res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'x-content-type-options': 'nosniff', 'content-security-policy': 'sandbox' })
@@ -121,9 +131,17 @@ route('GET', '/api/message/:id/part/:part', async (req, res) => {
 
 route('POST', '/api/tag', async (req) => {
   const { query, add, remove } = await readJson<{ query: string; add?: string[]; remove?: string[] }>(req)
-  await notmuch.tag(query, add ?? [], remove ?? [])
+  const result = await notmuch.tagUndoable(query, add ?? [], remove ?? [])
+  if (result.changed) schedulePush()
+  return { ok: true, ...result }
+})
+
+/** reverse a tag change: exactly the messages it changed (the `undo` token /api/tag or a filter's apply returned) */
+route('POST', '/api/undo', async (req) => {
+  const { token } = await readJson<{ token?: string }>(req)
+  const result = await notmuch.undo(String(token ?? ''))
   schedulePush()
-  return { ok: true }
+  return { ok: true, ...result }
 })
 
 // filters (afew): list, add/replace (and optionally apply to the mail already there), run once without saving, remove
@@ -142,11 +160,37 @@ route('POST', '/api/filters/apply', async (req) => {
 })
 route('DELETE', '/api/filters/:id', async (req) => { await filters.remove(req.params.id); return { ok: true } })
 
-route('POST', '/api/send', async (req) => send(await readJson<Outgoing>(req)))
+// calendars: a store of .ics files (server/calendar.ts); the browser expands and renders them (src/calendar/)
+route('GET', '/api/calendars', () => calendar.list())
+route('POST', '/api/calendars', async (req) => calendar.save(await readJson<{ id?: string; name: string; color?: string; url?: string }>(req)))
+route('DELETE', '/api/calendars/:id', async (req) => { await calendar.remove(req.params.id); return { ok: true } })
+route('POST', '/api/calendars/:id/refresh', async (req) => { await calendar.refresh(req.params.id); return { ok: true } })
+route('GET', '/api/calendars/:id/events', (req) => calendar.events(req.params.id))
+route('PUT', '/api/calendars/:id/events/:name', async (req) => {
+  const { ics, ifMatch } = await readJson<{ ics: string; ifMatch?: string }>(req)
+  return calendar.put(req.params.id, req.params.name, String(ics ?? ''), ifMatch)
+})
+route('DELETE', '/api/calendars/:id/events/:name', async (req) => { await calendar.del(req.params.id, req.params.name); return { ok: true } })
+
+route('POST', '/api/send', async (req) => {
+  const r = await send(await readJson<Outgoing>(req))
+  contacts.sent()
+  return r
+})
+route('GET', '/api/drafts', () => drafts.list())
+route('GET', '/api/drafts/:id', (req) => drafts.get(req.params.id))
+route('PUT', '/api/drafts/:id', async (req) => drafts.save(req.params.id, await readJson<drafts.Saved>(req)))
+route('POST', '/api/drafts/:id/open', async (req) => {
+  const { open, minimised } = await readJson<{ open: boolean; minimised?: boolean }>(req)
+  return drafts.setOpen(req.params.id, !!open, !!minimised)
+})
+route('DELETE', '/api/drafts/:id', (req) => drafts.remove(req.params.id))
+route('GET', '/api/contacts', () => contacts.list())
+route('GET', '/api/contacts/together', (req) => contacts.together(req.url_.searchParams.getAll('a').slice(0, 50)))
 
 route('GET', '/api/sync', async () => syncState)
 /** what is running now (and queued), and how the last sync went — for the app's spinner */
-route('GET', '/api/activity', async () => ({ activity: activity.list(), sync: syncState }))
+route('GET', '/api/activity', async () => ({ activity: activity.list(), sync: syncState, conflicts: await gmail.conflictCount() }))
 route('POST', '/api/sync', async (req) => {
   const { fetch } = await readJson<{ fetch?: boolean }>(req)
   return sync({ fetch: fetch !== false })
@@ -163,6 +207,14 @@ route('POST', '/api/gmail/finish', async (req) => {
   // the first pull of a big mailbox takes a long time: it runs in the background
   return gmail.finish(String(url ?? ''), () => { sync().then(s => { if (!s.ok) console.error('first gmail pull:', s.error) }) })
 })
+/** messages changed both here and in Gmail between syncs, waiting for the user's choice (container/gmi) */
+route('GET', '/api/gmail/conflicts', () => gmail.conflicts())
+route('POST', '/api/gmail/conflicts', async (req) => {
+  const { email, gids, keep } = await readJson<{ email: string; gids?: string[]; keep: 'here' | 'gmail' }>(req)
+  if (keep !== 'here' && keep !== 'gmail') throw new BadRequest('keep: here or gmail')
+  return resolveConflicts(String(email ?? ''), gids ?? 'all', keep)
+})
+
 route('DELETE', '/api/gmail/:email', async (req) => { await gmail.disconnect(req.params.email); return { ok: true } })
 
 // IMAP/SMTP accounts: find the servers, test and save (writes mbsyncrc/msmtprc), remove
@@ -254,7 +306,7 @@ const server = http.createServer(async (req_, res) => {
     }
     sendJson(res, 404, { error: 'not found' })
   } catch (e) {
-    const status = e instanceof BadRequest ? 400 : 500
+    const status = e instanceof BadRequest ? 400 : e instanceof calendar.Conflict ? 409 : 500
     if (status === 500) console.error(req.method, req.url, e)
     const error = e instanceof ExecError ? e.stderr.trim() || e.message : (e as Error).message
     if (!res.headersSent) sendJson(res, status, { error })

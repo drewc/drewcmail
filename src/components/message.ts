@@ -3,9 +3,10 @@ import { customElement, property, state } from 'lit/decorators.js'
 import { BaseElement, fa } from './base.ts'
 import { api, idQuery } from '../api.ts'
 import { attachments, calendarPart, cidMap, forwardBlock, hasHtml, leaves, originalHtml, plainText, prepareHtml, replyQuote, type Leaf } from '../body.ts'
-import { displayName, HIDDEN_TAGS, humanSize, longDate, shortDate } from '../format.ts'
+import { displayName, HIDDEN_TAGS, humanSize, longDate, shortDate, tagChangeText } from '../format.ts'
 import type { Identity, Message } from '../types.ts'
 import './invite.ts'
+import './attachments-hover.ts'
 
 const URL_RE = /(https?:\/\/[^\s<>"')\]]+[^\s<>"')\].,;:!?])/g
 
@@ -49,6 +50,9 @@ export class MailMessage extends BaseElement {
   @state() private addingTag = false
   /** the ⋮ menu by the date: reply, reply all, forward, add tag */
   @state() private menu = false
+  /** List-Unsubscribe, looked up when the message is first opened (null: not a list) */
+  @state() private unsub?: { oneClick?: string; mailto?: string; url?: string } | null
+  @state() private unsubscribed = false
 
   /** a click elsewhere closes it, and so does another message's menu opening (its click stops short of window) */
   private closeMenu = (e: Event) => { if ((e as CustomEvent).detail !== this) this.menu = false }
@@ -95,11 +99,46 @@ export class MailMessage extends BaseElement {
       </div>`
   }
 
+  protected updated() {
+    if (this.open && this.unsub === undefined) {
+      this.unsub = null
+      api.unsubscribeInfo(this.message.id)
+        .then(u => { this.unsub = u.oneClick || u.mailto || u.url ? u : null })
+        .catch(() => {})
+    }
+  }
+
+  /** like Gmail: ask, then the sender's one-click link, else a mail to it, else its page */
+  private async unsubscribe(e: Event) {
+    e.stopPropagation()
+    const u = this.unsub
+    if (!u) return
+    const from = displayName(this.message.headers.From)
+    if (!u.oneClick && !u.mailto) {
+      if (u.url) window.open(u.url, '_blank', 'noopener,noreferrer')
+      return
+    }
+    const how = u.oneClick
+      ? `drewcmail will ask ${new URL(u.oneClick).hostname} to stop sending you mail.`
+      : `drewcmail will send an unsubscribe email to ${decodeURIComponent(new URL(u.mailto!).pathname)}.`
+    if (!confirm(`Unsubscribe from ${from}?\n\n${how}`)) return
+    try {
+      const r = await api.unsubscribe(this.message.id)
+      this.unsubscribed = true
+      this.emit('toast', { text: r.done === 'mail' ? `Unsubscribe email sent to ${r.to}` : `Unsubscribed from ${from}` })
+    } catch (err) {
+      // the sender's own page is the fallback when the one-click or the mail fails
+      if (u.url && confirm(`${(err as Error).message}\n\nOpen the sender's unsubscribe page instead?`)) window.open(u.url, '_blank', 'noopener,noreferrer')
+      else this.emit('toast', { text: (err as Error).message })
+    }
+  }
+
   private get tags() { return this.message.tags.filter(t => !HIDDEN_TAGS.has(t) || t === 'unread') }
 
   private async tag(add: string[], remove: string[]) {
     try {
-      await api.tag(idQuery(this.message.id), add, remove)
+      const r = await api.tag(idQuery(this.message.id), add, remove)
+      this.emit('toast', { text: tagChangeText(add, remove), undo: r.undo })
       this.emit('changed')
     } catch (e) { this.emit('toast', { text: (e as Error).message }) }
   }
@@ -242,8 +281,8 @@ export class MailMessage extends BaseElement {
       <button class="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/60" @click=${() => { this.open = true }}>
         <span class="w-40 shrink-0 truncate text-sm ${unread ? 'font-bold' : 'font-medium'}">${from}</span>
         <span class="min-w-0 flex-1 truncate text-sm text-slate-500">${plainText(m).slice(0, 200)}</span>
-        ${calendarPart(m) ? html`<i class="${fa('calendar')} text-xs text-slate-400" title="Invitation"></i>`
-          : attachments(m).length ? html`<i class="${fa('paperclip')} text-xs text-slate-400"></i>` : nothing}
+        ${calendarPart(m) ? html`<i class="${fa('calendar')} text-xs text-slate-400" title="Invitation"></i>` : nothing}
+        ${attachments(m).length ? html`<mail-attachments-hover .message=${m}></mail-attachments-hover>` : nothing}
         <span class="shrink-0 text-xs text-slate-500">${shortDate(m.timestamp)}</span>
       </button>`
 
@@ -257,6 +296,10 @@ export class MailMessage extends BaseElement {
             <div class="flex items-baseline gap-2">
               <span class="truncate font-semibold">${from}</span>
               <span class="truncate text-xs text-slate-500">${h.From?.match(/<([^>]+)>/)?.[1] ?? ''}</span>
+              ${this.unsubscribed
+                ? html`<span class="shrink-0 text-xs text-slate-400">Unsubscribed</span>`
+                : this.unsub ? html`<button class="shrink-0 text-xs text-slate-500 underline hover:text-slate-700 dark:hover:text-slate-300"
+                                            title="Stop mail from this sender's list" @click=${this.unsubscribe}>Unsubscribe</button>` : nothing}
             </div>
             <button class="max-w-full truncate text-left text-xs text-slate-500 hover:underline" @click=${(e: Event) => { e.stopPropagation(); this.details = !this.details }}>
               to ${[h.To, h.Cc].filter(Boolean).map(a => a.split(',').map(x => displayName(x)).join(', ')).join(', ') || 'undisclosed recipients'}

@@ -9,7 +9,7 @@
     "build": "tsc && bun --bun vite build",
     "preview": "bun --bun vite preview",
     "server": "bun server/index.ts",
-    "check": "tsc && tsc -p server",
+    "check": "tsc && tsc -p server && tsc -p test",
     "podman:build": "podman build --format docker -t localhost/drewcmail -f Containerfile .",
     "podman:run": "sh container/run.sh",
     "podman:dev": "sh container/dev.sh"
@@ -17,6 +17,7 @@
   "dependencies": {
     "@grpc/grpc-js": "^1.14.5",
     "@grpc/proto-loader": "^0.8.1",
+    "ical.js": "^2.2.1",
     "nodemailer": "^10.0.10"
   },
   "devDependencies": {

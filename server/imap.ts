@@ -146,6 +146,10 @@ function explain(e: unknown, what: 'IMAP' | 'SMTP') {
   const text = (e instanceof ExecError ? e.stderr : (e as Error).message).trim()
   const lines = text.split('\n').map(l => l.trim()).filter(l => l && !/^(C: |S: |Channel |Opening|Connecting|Resolving|Logging in|Error: channel)/.test(l))
   const line = lines.find(l => /error|fail|refused|denied|invalid|cannot|could not|unable|timed out|NO |BAD /i.test(l)) ?? lines[0] ?? 'failed'
+  // the server renumbered a folder (Proton Bridge does when it rebuilds its cache): mbsync stops syncing it for good
+  const renumbered = [...text.matchAll(/far side box (.+?)(?: \(at UID \d+\))?: (?:UIDVALIDITY genuinely changed|Unable to recover from UIDVALIDITY change)/g)].map(m => m[1])
+  if (renumbered.length)
+    return `${what}: the server renumbered ${renumbered.join(', ')} (UIDVALIDITY changed) — these folders must be downloaded again`
   if (/AUTHENTICATIONFAILED|authentication failed|Invalid credentials|Invalid login|LOGIN failed|535|EAUTH/i.test(text))
     return `${what}: the server refused the user name or password — many providers need an app password`
   if (/wrong version number|packet length too long|unexpected eof/i.test(text))
@@ -299,16 +303,50 @@ const DRAFTS = ['Drafts', 'Draft']
  * the inbox; Sent/Trash/Spam folders become sent/deleted/spam. Read state comes from
  * the IMAP flags (maildir.synchronize_flags), not from here.
  */
-export async function newMailRules(): Promise<{ query: string; add: string[]; remove: string[] }[]> {
+export async function newMailRules(): Promise<notmuch.TagRule[]> {
   const folders = (a: ImapAccount, names: string[]) =>
     names.flatMap(n => [n, `INBOX/${n}`, `INBOX.${n}`]).map(n => `folder:"imap/${a.id}/${n}"`).join(' or ')
-  return (await load()).flatMap(a => [
-    { query: `folder:"imap/${a.id}/INBOX"`, add: ['inbox'], remove: [] },
-    { query: `folder:"imap/${a.id}/${a.sentFolder}" or ${folders(a, ['Sent'])}`, add: ['sent'], remove: ['unread'] },
-    { query: folders(a, TRASH), add: ['deleted'], remove: [] },
-    { query: folders(a, SPAM), add: ['spam'], remove: [] },
-    { query: folders(a, DRAFTS), add: ['draft'], remove: [] },
-  ])
+  const accounts = await load()
+  return [
+    ...accounts.flatMap(a => [
+      { query: `folder:"imap/${a.id}/INBOX"`, add: ['inbox'], remove: [] },
+      { query: `folder:"imap/${a.id}/${a.sentFolder}" or ${folders(a, ['Sent'])}`, add: ['sent'], remove: ['unread'] },
+      { query: folders(a, TRASH), add: ['deleted'], remove: [] },
+      { query: folders(a, SPAM), add: ['spam'], remove: [] },
+      { query: folders(a, DRAFTS), add: ['draft'], remove: [] },
+    ]),
+    ...(await Promise.all(accounts.filter(a => a.proton).map(protonRules))).flat(),
+  ]
+}
+
+/**
+ * Bridge shows Proton's folders as Folders/<name> and its labels as Labels/<name>
+ * (a message with labels is in each of them): both become the tag <name>, as Gmail's
+ * labels do through lieer; Starred is flagged. One way only: tags do not move mail in Proton.
+ */
+export async function protonRules(a: ImapAccount): Promise<notmuch.TagRule[]> {
+  const rules: notmuch.TagRule[] = [{ query: `folder:"imap/${a.id}/Starred"`, add: ['flagged'], remove: [] }]
+  for (const top of ['Folders', 'Labels']) {
+    for (const name of await maildirs(path.join(IMAP_DIR, a.id, top))) {
+      // a name notmuch cannot take as a tag (or quote in a query) stays untagged
+      try { notmuch.checkTags([name]) } catch { continue }
+      rules.push({ query: `folder:"imap/${a.id}/${top}/${name}"`, add: [name], remove: [] })
+    }
+  }
+  return rules
+}
+
+/** the Maildir folders under dir (any depth: Proton's subfolders are a/b), relative to it */
+async function maildirs(dir: string, prefix = ''): Promise<string[]> {
+  let entries
+  try { entries = await fs.readdir(path.join(dir, prefix), { withFileTypes: true }) } catch { return [] }
+  const found: string[] = []
+  for (const e of entries.filter(e => e.isDirectory() && !['cur', 'new', 'tmp'].includes(e.name))) {
+    const rel = prefix ? `${prefix}/${e.name}` : e.name
+    if (await fs.stat(path.join(dir, rel, 'cur')).then(() => true, () => false)) found.push(rel)
+    found.push(...await maildirs(dir, rel))
+  }
+  return found
 }
 
 // ---- finding the servers -------------------------------------------------------------

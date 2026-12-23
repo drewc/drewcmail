@@ -30,6 +30,13 @@ const MANY = 50
 @customElement('mail-sidebar')
 export class Sidebar extends BaseElement {
   @property() q = ''
+  /** the calendar is showing */
+  @property({ type: Boolean }) calendar = false
+  /** the Drafts folder is showing */
+  @property({ type: Boolean }) drafts = false
+  /** how many drafts drewcmail keeps (server/drafts.ts) */
+  @state() private draftCount = 0
+  private loadDrafts = () => { api.drafts().then(l => { this.draftCount = l.length }).catch(() => {}) }
   @state() private tags: string[] = []
   @state() private counts: Record<string, number> = {}
   /** a tag's right-click menu; `rename` while its name is being edited */
@@ -46,7 +53,9 @@ export class Sidebar extends BaseElement {
     window.addEventListener('resize', this.closeMenu)
     window.addEventListener('keydown', this.menuKey, true)
     window.addEventListener('contextmenu', this.closeMenu, true)
+    window.addEventListener('drafts-changed', this.loadDrafts)
     this.load()
+    this.loadDrafts()
   }
 
   disconnectedCallback() {
@@ -55,6 +64,7 @@ export class Sidebar extends BaseElement {
     window.removeEventListener('resize', this.closeMenu)
     window.removeEventListener('keydown', this.menuKey, true)
     window.removeEventListener('contextmenu', this.closeMenu, true)
+    window.removeEventListener('drafts-changed', this.loadDrafts)
     super.disconnectedCallback()
   }
 
@@ -71,8 +81,8 @@ export class Sidebar extends BaseElement {
       const n = (await api.count([query]))[query] ?? 0
       if (!n) { this.emit('toast', { text: 'Nothing to change' }); return }
       if (what && n > MANY && !confirm(`${what(n)}?`)) return
-      await api.tag(query, add, remove)
-      this.emit('toast', { text: done })
+      const r = await api.tag(query, add, remove)
+      this.emit('toast', { text: done, undo: r.undo })
       this.emit('changed')
     } catch (e) { this.emit('toast', { text: (e as Error).message }) }
   }
@@ -150,6 +160,8 @@ export class Sidebar extends BaseElement {
       // every count in one request (one `notmuch count --batch` on the server): folders and tags alike
       this.counts = await api.count([...FOLDERS.filter(f => f[3]).map(f => UNREAD(f[2])), ...tags.map(t => UNREAD(tagQuery(t)))])
       this.tags = tags
+      // for the app's ☰ badge, when the sidebar is a hidden drawer
+      this.emit('inbox-unread', this.counts[UNREAD('tag:inbox')] ?? 0)
     } catch { /* the list still works without counts */ }
   }
 
@@ -179,7 +191,18 @@ export class Sidebar extends BaseElement {
                 class="mb-4 ml-3 flex w-fit items-center gap-3 rounded-2xl bg-sky-600 px-5 py-3 font-medium text-white shadow hover:bg-sky-700">
           <i class="${fa('pen')}"></i> Compose
         </button>
-        <ul>${FOLDERS.map(([label, icon, q, unread]) => this.item(label, icon, q, unread ? this.counts[UNREAD(q)] : undefined))}</ul>
+        <ul>${FOLDERS.map(([label, icon, q, unread]) => html`
+          ${this.item(label, icon, q, unread ? this.counts[UNREAD(q)] : undefined)}
+          ${q === 'tag:sent' ? html`
+            <li><a href="#drafts" class="flex items-center gap-3 rounded-r-full py-1.5 pr-3 pl-4 text-sm ${this.drafts
+              ? 'bg-sky-100 font-semibold text-sky-800 dark:bg-sky-900/60 dark:text-sky-200' : 'hover:bg-slate-200/70 dark:hover:bg-slate-800'}">
+              <i class="${fa('file-pen')} w-4 text-center ${this.drafts ? '' : 'text-slate-500 dark:text-slate-400'}"></i>
+              <span class="flex-1 truncate">Drafts</span>${this.draftCount ? html`<span class="text-xs font-semibold">${this.draftCount}</span>` : ''}</a></li>` : ''}`)}</ul>
+        <ul class="mt-2">
+          <li><a href="#cal=week" class="flex items-center gap-3 rounded-r-full py-1.5 pr-3 pl-4 text-sm ${this.calendar
+            ? 'bg-sky-100 font-semibold text-sky-800 dark:bg-sky-900/60 dark:text-sky-200' : 'hover:bg-slate-200/70 dark:hover:bg-slate-800'}">
+            <i class="${fa('calendar-days')} w-4 text-center ${this.calendar ? '' : 'text-slate-500 dark:text-slate-400'}"></i>Calendar</a></li>
+        </ul>
         ${this.tags.length ? html`
           <h2 class="mt-5 mb-1 pl-4 text-xs font-semibold tracking-wide text-slate-500 uppercase">Tags</h2>
           <ul>${this.tags.map(t => this.item(t, 'tag', tagQuery(t), this.counts[UNREAD(tagQuery(t))], true))}</ul>` : ''}

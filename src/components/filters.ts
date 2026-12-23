@@ -158,31 +158,36 @@ export class Filters extends BaseElement {
     e.preventDefault()
     if (!this.editing) return
     await this.submit(async () => {
-      const { applied } = await api.filterSave({ id: this.editing?.id, ...this.formFilter() }, this.apply)
-      return applied ? `Filter saved — applied to ${messages(applied)}` : 'Filter saved — it runs on new mail'
+      const { applied, undo } = await api.filterSave({ id: this.editing?.id, ...this.formFilter() }, this.apply)
+      // Undo takes back the tagging, not the filter
+      return applied ? { text: `Filter saved — applied to ${messages(applied)}`, undo } : 'Filter saved — it runs on new mail'
     })
   }
 
   /** tag what matches now and keep no filter */
   private applyOnce() {
-    return this.submit(async () => `Applied once to ${messages((await api.filterApply(this.formFilter())).applied)} — no filter saved`)
+    return this.submit(async () => {
+      const { applied, undo } = await api.filterApply(this.formFilter())
+      return { text: `Applied once to ${messages(applied)} — no filter saved`, undo }
+    })
   }
 
   /** run a saved filter over the mail there now */
   private async runNow(f: MailFilter) {
     try {
-      const { applied } = await api.filterApply(f)
-      this.emit('toast', { text: `${f.name || 'Filter'}: applied to ${messages(applied)}` })
+      const { applied, undo } = await api.filterApply(f)
+      this.emit('toast', { text: `${f.name || 'Filter'}: applied to ${messages(applied)}`, undo })
       if (applied) this.emit('changed')
     } catch (e) { this.error = (e as Error).message }
   }
 
   /** save or apply the form, then say so, refresh, and leave the form */
-  private async submit(act: () => Promise<string>) {
+  private async submit(act: () => Promise<string | { text: string; undo?: string }>) {
     this.busy = true
     this.error = ''
     try {
-      this.emit('toast', { text: await act() })
+      const said = await act()
+      this.emit('toast', typeof said === 'string' ? { text: said } : said)
       this.emit('changed')
       if (this.thread) { this.close(); return }
       this.editing = null

@@ -6,6 +6,8 @@ import { calendarPart } from '../body.ts'
 import { addressOf, formatAddress } from '../format.ts'
 import { describeRule, googleCalendarUrl, invite, reply, type Invite, type PartStat, type Person, type When } from '../ical.ts'
 import type { Identity, Message } from '../types.ts'
+import { parse as parseCalendar, setPartstat as setCalPartstat } from '../calendar/model.ts'
+import { store } from '../calendar/store.ts'
 
 const ANSWERS: { stat: PartStat; label: string; verb: string; subject: string }[] = [
   { stat: 'ACCEPTED', label: 'Yes', verb: 'accepted', subject: 'Accepted' },
@@ -73,10 +75,17 @@ export class MailInvite extends BaseElement {
   /** answered in this session (the sent copy arrives with the next sync) */
   @state() private answered?: PartStat
   @state() private addMenu = false
+  /** our calendar's copy of this event, if there is one */
+  @state() private cal?: { calendar: string; name: string; file: string; sequence: number }
+  /** other events at the same time */
+  @state() private clashes: { summary: string; start: Date; end: Date }[] = []
+  @state() private calNote = ''
+  private replyApplied = false
+  private onStore = () => this.syncCalendar()
 
   private closeMenu = () => { this.addMenu = false }
-  connectedCallback() { super.connectedCallback(); window.addEventListener('click', this.closeMenu) }
-  disconnectedCallback() { window.removeEventListener('click', this.closeMenu); super.disconnectedCallback() }
+  connectedCallback() { super.connectedCallback(); window.addEventListener('click', this.closeMenu); store.addEventListener('changed', this.onStore) }
+  disconnectedCallback() { window.removeEventListener('click', this.closeMenu); store.removeEventListener('changed', this.onStore); super.disconnectedCallback() }
 
   willUpdate(changed: Map<string, unknown>) {
     if (changed.has('message')) this.load()
@@ -93,6 +102,73 @@ export class MailInvite extends BaseElement {
     }
     this.source = source
     this.inv = invite(source)
+    this.replyApplied = false
+    store.load().then(() => this.syncCalendar()).catch(() => {})
+  }
+
+  /** what our calendars say about this event: our copy, clashes; a guest's answer goes into our copy */
+  private syncCalendar() {
+    const inv = this.inv
+    if (!inv?.uid) return
+    const found = store.find(inv.uid)
+    this.cal = found ? {
+      calendar: found.cal.id, name: found.cal.name, file: found.file.name,
+      sequence: Number(found.file.comp.getFirstSubcomponent('vevent')?.getFirstPropertyValue('sequence') ?? 0),
+    } : undefined
+    if (inv.start && inv.method !== 'REPLY') {
+      const s = inv.start.date, e = inv.end?.date ?? new Date(s.getTime() + 3600000)
+      this.clashes = store.occurrences(s, e).filter(o => o.uid !== inv.uid && !o.allDay && o.status !== 'CANCELLED')
+    }
+    if (inv.method === 'REPLY' && !this.replyApplied) {
+      this.replyApplied = true
+      const a = inv.attendees[0]
+      if (found && a) {
+        // (the card can render again — the thread reloads once read: the answer may be in already)
+        if (setCalPartstat(found.file.comp, a.email, a.partstat)) store.put(found.cal.id, found.file.comp, found.file.name, found.file.etag).catch(() => {})
+        this.calNote = `${this.ours(a.email) ? 'Your' : `${who(a)}’s`} answer is in your calendar (${found.cal.name})`
+      }
+    }
+  }
+
+  /** the invitation as our calendar keeps it: no METHOD, our answer as our PARTSTAT */
+  private storedCopy(stat?: PartStat) {
+    const comp = parseCalendar(this.source)
+    comp.removeAllProperties('method')
+    const me = this.me.identity
+    if (stat && me) setCalPartstat(comp, this.me.attendee?.email ?? me.email, stat)
+    return comp
+  }
+
+  private target() { return store.writable.find(c => !store.hidden.has(c.id)) ?? store.writable[0] }
+
+  private async addToCalendar(stat?: PartStat) {
+    const t = this.target()
+    if (!t) { this.emit('toast', { text: 'No calendar to add it to' }); return }
+    try {
+      await store.put(t.id, this.storedCopy(stat ?? this.myAnswer))
+      this.emit('toast', { text: `Added to ${t.name}` })
+    } catch (e) { this.emit('toast', { text: (e as Error).message }) }
+  }
+
+  /** a newer invitation (higher SEQUENCE) over our copy — keeping our answer */
+  private async updateCalendar() {
+    const found = this.inv && store.find(this.inv.uid)
+    if (!found) return
+    const mine = this.me.attendee?.email ?? this.me.identity?.email
+    const ourStat = mine ? found.file.comp.getAllSubcomponents('vevent').flatMap(v => v.getAllProperties('attendee'))
+      .find(a => String(a.getFirstValue()).replace(/^mailto:/i, '').toLowerCase() === mine.toLowerCase())?.getParameter('partstat') as PartStat | undefined : undefined
+    try {
+      await store.put(found.cal.id, this.storedCopy(ourStat ?? this.myAnswer), found.file.name, found.file.etag)
+      this.emit('toast', { text: `Updated in ${found.cal.name}` })
+    } catch (e) { this.emit('toast', { text: (e as Error).message }) }
+  }
+
+  private async removeFromCalendar() {
+    if (!this.cal) return
+    try {
+      await store.remove(this.cal.calendar, this.cal.file)
+      this.emit('toast', { text: `Removed from ${this.cal.name}` })
+    } catch (e) { this.emit('toast', { text: (e as Error).message }) }
   }
 
   private ours(email?: string) { return !!email && this.identities.some(i => i.email.toLowerCase() === email.toLowerCase()) }
@@ -140,6 +216,11 @@ export class MailInvite extends BaseElement {
         icalEvent: { method: 'REPLY', content: reply(inv, identity, stat) },
       })
       this.answered = stat
+      // and our calendar: the answer in our copy, or (going) the event added
+      const found = store.find(inv.uid)
+      if (found) {
+        if (setCalPartstat(found.file.comp, this.me.attendee?.email ?? identity.email, stat)) await store.put(found.cal.id, found.file.comp, found.file.name, found.file.etag)
+      } else if (stat !== 'DECLINED') await this.addToCalendar(stat).catch(() => {})
       this.emit('toast', { text: `Replied “${answer.label}” to ${who(inv.organizer)}` })
       this.emit('changed')
     } catch (e) {
@@ -208,7 +289,7 @@ export class MailInvite extends BaseElement {
         <button class="rounded-md px-2 py-1 text-sm text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200"
                 aria-haspopup="menu" aria-expanded=${this.addMenu}
                 @click=${(e: Event) => { e.stopPropagation(); this.addMenu = !this.addMenu }}>
-          <i class="${fa('calendar-plus')}"></i> Add to calendar</button>
+          <i class="${fa('arrow-up-right-from-square')}"></i> Other calendars</button>
         ${this.addMenu ? html`
           <div role="menu" class="absolute right-0 bottom-full z-30 mb-1 w-52 rounded-lg border border-slate-200 bg-white py-1 text-slate-700 shadow-xl dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
             <button role="menuitem" class="${item}" @click=${this.download}><i class="${fa('download')} w-4 text-slate-500"></i>Download .ics</button>
@@ -216,6 +297,23 @@ export class MailInvite extends BaseElement {
               <i class="${fa('google', 'brands')} w-4 text-slate-500"></i>Google Calendar</a>` : nothing}
           </div>` : nothing}
       </span>`
+  }
+
+  /** our calendar: add it, it is there (open that day), a newer version to take, or a cancellation to apply */
+  private renderCalendar(inv: Invite, cancelled: boolean) {
+    const b = 'rounded-md px-2 py-1 text-sm font-medium'
+    if (cancelled) return this.cal ? html`
+      <button class="${b} text-red-700 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950" @click=${this.removeFromCalendar}>
+        <i class="${fa('calendar-xmark')}"></i> Remove from ${this.cal.name}</button>` : nothing
+    if (!this.cal) return html`
+      <button class="${b} text-sky-700 hover:bg-sky-50 dark:text-sky-400 dark:hover:bg-slate-700" @click=${() => this.addToCalendar()}>
+        <i class="${fa('calendar-plus')}"></i> Add to calendar</button>`
+    if (inv.sequence > this.cal.sequence) return html`
+      <button class="${b} text-amber-700 hover:bg-amber-50 dark:text-amber-400 dark:hover:bg-slate-700" @click=${this.updateCalendar}
+              title="This invitation is newer than your calendar's copy"><i class="${fa('rotate')}"></i> Update ${this.cal.name}</button>`
+    const day = inv.start ? `${inv.start.date.getFullYear()}-${String(inv.start.date.getMonth() + 1).padStart(2, '0')}-${String(inv.start.date.getDate()).padStart(2, '0')}` : ''
+    return html`<a class="${b} text-emerald-700 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-slate-700" href="#cal=day&d=${day}">
+      <i class="${fa('calendar-check')}"></i> In ${this.cal.name}</a>`
   }
 
   /** someone's answer to an invitation of ours: one line */
@@ -230,6 +328,7 @@ export class MailInvite extends BaseElement {
         <div class="min-w-0">
           <div><b>${this.ours(a.email) ? 'You' : who(a)}</b> ${verb} <b>${inv.summary || 'the invitation'}</b></div>
           ${inv.start ? html`<div class="text-xs text-slate-500">${range(inv.start, inv.end)}</div>` : nothing}
+          ${this.calNote ? html`<div class="text-xs text-emerald-700 dark:text-emerald-400"><i class="${fa('calendar-check')}"></i> ${this.calNote}</div>` : nothing}
         </div>
       </div>`
   }
@@ -277,6 +376,8 @@ export class MailInvite extends BaseElement {
                    href=${inv.join} target="_blank" rel="noopener noreferrer"><i class="${fa('video')}"></i> Join</a>` : nothing}`) : nothing}
             ${inv.organizer ? row('user', html`${mine ? 'You' : who(inv.organizer)} <span class="text-slate-500">· organizer</span>`) : nothing}
             ${this.renderGuests(inv)}
+            ${this.clashes.length && !cancelled ? row('triangle-exclamation', html`<span class="text-amber-700 dark:text-amber-400">Clashes with
+              ${this.clashes.slice(0, 3).map((c, i) => html`${i ? ', ' : ' '}<b>${c.summary || '(no title)'}</b> (${c.start.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })})`)}${this.clashes.length > 3 ? ` and ${this.clashes.length - 3} more` : ''}</span>`) : nothing}
           </div>
         </div>
 
@@ -291,6 +392,7 @@ export class MailInvite extends BaseElement {
             : cancelled ? html`<span class="text-sm text-slate-500">This event was cancelled${inv.organizer ? ` by ${who(inv.organizer)}` : ''}.</span>`
             : mine ? html`<span class="text-sm text-slate-500">You organized this event.</span>` : nothing}
           <span class="flex-1"></span>
+          ${this.renderCalendar(inv, cancelled)}
           ${cancelled ? nothing : this.renderAdd(inv)}
         </div>
       </section>`

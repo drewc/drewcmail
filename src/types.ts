@@ -55,6 +55,13 @@ export type SyncState = { running: boolean; last?: string; ok?: boolean; error?:
 /** something the server is doing (or waiting to do): a sync step, a Gmail push, Bridge syncing */
 export type Activity = { id: number; what: string; since: string; detail?: string; waiting?: boolean }
 
+/** a compose window's file picked from disk, base64 */
+export type Attachment = { filename: string; contentType: string; content: string; size: number }
+
+/** a draft kept on the server (server/drafts.ts): the compose window as it was */
+export type SavedDraft = { id: string; updated: number; open: boolean; minimised?: boolean; draft: Draft & { showCc?: boolean }; attachments?: Attachment[] }
+export type DraftSummary = { id: string; updated: number; open: boolean; to?: string; subject?: string; snippet?: string; attachments: number }
+
 export type Draft = {
   from?: string
   to?: string
@@ -73,6 +80,12 @@ export type Draft = {
   inReplyTo?: string
   references?: string
 }
+
+/** a calendar (server/calendar.ts): ours, or a read-only subscription to an ICS feed (`url`) */
+export type CalendarInfo = { id: string; name: string; color: string; url?: string; refreshed?: string; error?: string; readOnly: boolean }
+
+/** a message changed both here and in Gmail between syncs (container/gmi): waits for the user's choice */
+export type GmailConflict = { email: string; gid: string; id: string; subject: string; from: string; here: string[]; gmail: string[]; chosen?: 'here' | 'gmail' }
 
 export type GmailAccount = { email: string; authorized: boolean; syncing: boolean; last?: string; ok?: boolean; error?: string }
 

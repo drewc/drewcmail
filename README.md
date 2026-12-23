@@ -128,20 +128,49 @@ project's runtime (`devEngines.runtime`, Bun 1.4.2 — the version in the image)
 (checksummed in the lockfile) into `node_modules/.bin`, and the scripts run Vite and the server with it.
 Nothing to install system-wide; `pnpm exec bun …` for anything else.
 
-The easiest loop is the dev pod — the image's tools with this source tree bind-mounted, so nothing is
-rebuilt or restarted by hand:
+`make` lists the everyday commands (`make help`); the Makefile is short and each recipe is the one step:
 
 ```sh
-pnpm podman:dev      # sh container/dev.sh: SPA with Vite on http://localhost:5174, server on 127.0.0.1:8026
-sh container/dev.sh logs   # follow the logs again (Ctrl-C only stops following)
-sh container/dev.sh stop   # stop and remove the pod
+make check           # typecheck src/, server/ and test/ — after every change
+make dev             # the dev pod in the background: SPA on http://localhost:5174, server on 127.0.0.1:8026
+make dev-logs        # follow its logs (dev-stop removes it)
+make dev-activity    # what its server is doing — check before saving under server/ (see below)
+make image           # the image, after Containerfile or package changes (make run: the live container)
+make sandbox         # a throwaway server with test mail on http://127.0.0.1:8098 (make -C test help)
 ```
+
+To try new features on a real (test) Gmail account without touching your mail: `bin/drewcmail-test start` runs a
+separate instance on http://localhost:8030 with its own data; connect the test account in its Accounts dialog,
+then `bin/drewcmail-test seed` fills it (the test account is drewcmail8@gmail.com; its password is in the desktop keyring — `bin/drewcmail-test password`) with the test mail (invitations, a newsletter, labels).
+`build` after a change under `src/`, `restart` after one under `server/`; `bin/drewcmail-test` alone lists the rest.
+The sign-in is saved in `~/.local/share/drewcmail-test` (mode 0600), never in the repo.
+
+If the dev pod is where you read your real mail, drive it with `bin/drewcmail-dev`: `start`, `stop`, `restart`,
+`compile` (check and rebuild the image; `restart` then moves the pod onto it), `status`, `logs`. `stop` and
+`restart` wait until no Gmail push or pull is running — a restart throws that work away (`--now` to skip).
+
+The easiest loop is the dev pod — the image's tools with this source tree bind-mounted, so nothing is
+rebuilt or restarted by hand (`make dev`, or `pnpm podman:dev` / `sh container/dev.sh` to follow its logs).
 
 Saving under `src/` reloads the page (Vite; Lit elements cannot be redefined, so a full reload rather than
 HMR); saving under `server/` restarts the server (`container/dev-server.ts`, which watches the directory —
 `bun --watch` loses files that editors save by renaming). It uses its own data, `~/.local/share/drewcmail-dev/mail`
 and `~/.config/drewcmail-dev` (`MAIL_DIR`/`CONFIG_DIR` to change — never the live ones while `drewcmail` runs:
 one notmuch database, one Bridge). Rebuild the image only for Containerfile or package changes.
+Its data is whatever you connected — your real mail, if you signed in: a server restart stops a running
+Gmail push or pull, which then starts over, so `make dev-activity` (or `make dev-wait-idle`) before saving
+under `server/`, and try anything that changes mail in the sandbox, not here.
+
+How changes are tested — the sandbox, fixtures, driving the browser — is in [test/README.md](test/README.md).
+The sandbox (`test/Makefile`) runs the image on this source tree with throwaway data and synthetic mail —
+invitations, a newsletter with inline images and attachments, spam, labels — at http://127.0.0.1:8098:
+
+```sh
+make -C test up                         # fresh data and fixtures (FAKE_GMAIL=1: fake Gmail accounts too)
+make -C test greenmail                  # the same with a GreenMail server, so sending works (make -C test sent)
+make -C test cdp SCRIPT=test/cdp/example.js   # drive a headless Chromium; screenshots in .sandbox/shots
+make -C test down                       # remove it all
+```
 The ports are not the defaults (Vite's 5173, the container's 8025), so a host `pnpm dev` and the live
 `drewcmail` container can keep running; `VITE_BIND`/`API_BIND` to change them.
 
@@ -150,7 +179,7 @@ Or piece by piece:
 ```sh
 pnpm podman:run      # the API (or: pnpm server — bun server/index.ts — if notmuch is installed on the host)
 pnpm dev             # vite (under bun) on :5173, /api proxied to 127.0.0.1:8025 (MAIL_API to change)
-pnpm check           # tsc for src/ and server/
+pnpm check           # tsc for src/, server/ and test/
 pnpm build           # dist/ — see packages/@spinal/shadow-css/README.md for the checks
 ```
 
@@ -164,6 +193,17 @@ archive removes `inbox`, delete adds `deleted`, spam adds `spam` (both excluded 
 Keys: `j`/`k` move · `o`/Enter open · `u`/Esc back · `e` archive · `#` delete · `!` spam · `s` star ·
 `U`/`I` unread/read · `r` reply · `a` reply all · `c` compose · `/` search · `g` fetch mail ·
 Ctrl+Enter send. Right-click a conversation for a menu of the same actions.
+
+### Calendar
+
+**Calendar** in the sidebar: day, week and month views of your calendars; click a free time to add an event,
+an event for its details. An event with guests is sent to them as an invitation by email — the standard every
+calendar understands (Google, Outlook, Proton, Apple, Fastmail…) — and updates and cancellations follow.
+Invitations you get show a card: **Add to calendar**, answer **Yes / Maybe / No** (the answer goes to the
+organizer and into your copy), take an updated version, remove a cancelled one; guests' answers to your events
+are recorded; clashes with your other events are shown. Other calendars can be **subscribed** to by their ICS
+address (calendars menu → Subscribe): Google's "secret address in iCal format", Outlook's published calendar,
+Proton's share link — read-only here, fetched again on every sync. Two-way sync with providers is not built yet.
 
 ### Filters
 

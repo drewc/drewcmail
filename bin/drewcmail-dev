@@ -1,0 +1,78 @@
+#!/bin/sh
+# Control the dev pod (container/dev.sh) — which holds REAL mail when it is the one you read your mail with.
+# Every command that would interrupt it waits for a running Gmail push or pull to finish first: a restart
+# throws that work away and lieer starts it over (a big one takes hours). --now skips the wait.
+#
+#   bin/drewcmail-dev start            start the pod (refuses if it runs: dev.sh would replace it mid-sync)
+#   bin/drewcmail-dev stop [--now]     wait until no Gmail push/pull runs, then stop and remove the pod
+#   bin/drewcmail-dev restart [--now]  wait, then recreate the pod (server and Vite) on the current image —
+#                                      e.g. after `compile`
+#   bin/drewcmail-dev compile          pnpm check, then rebuild the image (Containerfile, packages, Bridge) —
+#                                      the pod keeps running the old image until `restart`
+#   bin/drewcmail-dev status           the pod, and what its server is doing
+#   bin/drewcmail-dev logs             follow its logs (Ctrl-C stops following, not the pod)
+#   bin/drewcmail-dev wait             just wait until no Gmail push or pull runs
+#
+# Code changes need none of this: the pod runs the source tree — src/ reloads in the browser, and a save
+# under server/ restarts the server by itself (so check `status` before saving there).
+# The SPA is on http://localhost:5174, the server on http://127.0.0.1:8026 (VITE_BIND / API_BIND, as dev.sh).
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+POD=drewcmail-dev
+API=http://${API_BIND:-127.0.0.1:8026}
+BUN=$ROOT/node_modules/.bin/bun
+
+running() { [ "$(podman pod ps --filter name="^$POD\$" --format '{{.Status}}' 2>/dev/null)" = Running ]; }
+server_id() { podman inspect -f '{{.Id}}' "$POD-server" 2>/dev/null || true; }
+
+# until the server answers — and, given an old container id, until it is a new container that answers
+wait_up() {
+  printf '%s' "$1"
+  for _ in $(seq 90); do
+    if [ "$(server_id)" != "${2:-}" ] && curl -sf "$API/api/sync" > /dev/null; then
+      echo; echo "up: http://localhost:5174 (server $API)"; return; fi
+    printf .; sleep 1
+  done
+  echo; echo "not answering after 90 s: bin/drewcmail-dev logs"; exit 1
+}
+
+# until no lieer push or pull runs (test/activity.ts --wait); nothing to wait for when the server is down
+wait_idle() {
+  if [ "${1:-}" = --now ]; then echo "not waiting (--now): a running Gmail push or pull is lost"; return; fi
+  if ! curl -sf "$API/api/activity" > /dev/null; then return; fi
+  "$BUN" "$ROOT/test/activity.ts" "$API" --wait
+}
+
+case "${1:-}" in
+  start)
+    if running; then echo "$POD is running already (restart to restart it)"; exit 0; fi
+    nohup sh "$ROOT/container/dev.sh" > /dev/null 2>&1 &
+    wait_up "starting $POD"
+    ;;
+  stop)
+    running || { echo "$POD is not running"; exit 0; }
+    wait_idle "${2:-}"
+    sh "$ROOT/container/dev.sh" stop > /dev/null && echo "$POD stopped"
+    ;;
+  restart)
+    running || { echo "$POD is not running: start it"; exit 1; }
+    wait_idle "${2:-}"
+    # recreated, not `podman pod restart`: a restarted container keeps the image it was made from, and
+    # after `compile` the point is the new one (dev.sh replaces the pod)
+    old=$(server_id)
+    nohup sh "$ROOT/container/dev.sh" > /dev/null 2>&1 &
+    wait_up "restarting $POD" "$old"
+    ;;
+  compile)
+    (cd "$ROOT" && pnpm check && pnpm podman:build)
+    if running; then echo "built — the pod still runs the old image: bin/drewcmail-dev restart"; fi
+    ;;
+  status)
+    if running; then echo "$POD: running"; else echo "$POD: not running"; exit 0; fi
+    "$BUN" "$ROOT/test/activity.ts" "$API" || true
+    ;;
+  logs) exec sh "$ROOT/container/dev.sh" logs ;;
+  wait) wait_idle ;;
+  *) sed -n '2,/^[^#]/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

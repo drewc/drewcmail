@@ -61,8 +61,8 @@ export class ThreadView extends BaseElement {
 
   private async tagThread(add: string[], remove: string[], text: string, close = false) {
     try {
-      await api.tag(threadQuery(this.threadId), add, remove)
-      this.emit('toast', { text })
+      const r = await api.tag(threadQuery(this.threadId), add, remove)
+      this.emit('toast', { text, undo: r.undo })
       this.emit('changed')
       if (close) this.emit('open-thread', { id: null })
     } catch (e) { this.emit('toast', { text: (e as Error).message }) }

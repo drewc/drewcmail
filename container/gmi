@@ -1,23 +1,43 @@
 #!/usr/bin/python3
 """
-gmi (lieer) with one fix, installed ahead of Debian's /usr/bin/gmi.
+gmi (lieer) with two fixes, installed ahead of Debian's /usr/bin/gmi.
 
-On a big push lieer looks up every changed message, then works out the changes
-locally — minutes without a request (9 min for 209k messages). Google closes the idle
-keep-alive connection meanwhile, and the first push batch fails with BrokenPipe
-(httplib2 does not retry it), so the push never completes. Before pushing, drop the
-pooled connections: the batches then start on a fresh one.
+1. Big pushes: lieer looks up every changed message, then works out the changes locally —
+   minutes without a request (9 min for 209k messages). Google closes the idle keep-alive
+   connection meanwhile, and the first push batch fails with BrokenPipe (httplib2 does not
+   retry it), so the push never completes. Before pushing, drop the pooled connections: the
+   batches then start on a fresh one. (The push requests are built before push_changes() and
+   carry the client's http, and a batch sends through its first request's http — so the pool
+   is emptied in place, rather than building a new client.)
 
-The push requests are built before push_changes() and carry the client's http, and a
-batch sends through its first request's http — so the pool is emptied in place,
-rather than building a new client.
+2. Never overwrite either side silently. A push refuses a message whose Gmail history moved since
+   the last pull ("remote has changed, will not update") — and lieer's own previous push moves it, so
+   two pushes between pulls (label, then mark read) refuse the second; the pull after that then copies
+   Gmail's labels over the message, silently undoing the local change. So:
+   - a push remembers the labels it left on each message (`ours`, from Gmail's replies);
+   - a refused message whose Gmail labels are still exactly `ours` was changed by nobody else: pushed;
+   - a pull leaves alone messages with local changes not pushed yet (`pending`; and those changed here
+     since the last push read the database) — unless Gmail changed them too, which makes a conflict;
+   - a conflict (changed here and in Gmail) is neither pushed nor pulled: it waits in `conflicts` until
+     the user chooses (the app asks: `resolve`, then the next push forces ours / the next pull takes Gmail's).
+   The state is .drewcmail-sync.json in the repository: synced_rev (the notmuch revision up to which
+   local changes reached a push or came from a pull), pending, ours, conflicts, resolve.
+
+3. Replies to a message with an empty or no Subject: `gmi send` compares the parent's subject with the
+   reply's, and notmuch2's header() raises LookupError for an empty header, so the send failed
+   ("Gmail: LookupError"). While sending, a header that is not there reads as "".
 """
+import json
+import os
 import sys
 
 sys.path.insert(0, "/usr/share/lieer")  # where Debian installs lieer (its gmi runs from there)
 
+import notmuch2  # noqa: E402
 from lieer import Gmailieer  # noqa: E402
-from lieer import remote  # noqa: E402
+from lieer import local, remote  # noqa: E402
+
+# ---- 1. a fresh connection to push on ----------------------------------------------------
 
 _push_changes = remote.Remote.push_changes
 
@@ -34,6 +54,306 @@ def push_changes(self, actions, cb):
 
 
 remote.Remote.push_changes = push_changes
+
+# ---- 2. never overwrite either side silently ----------------------------------------------------
+
+STATE = ".drewcmail-sync.json"  # relative: read and written only after lieer's setup has changed into the repository
+EMPTY = {"synced_rev": 0, "pending": [], "ours": {}, "conflicts": {}, "resolve": {}}
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            s = json.load(f)
+    except (OSError, ValueError):
+        return None  # first run: nothing known to be pending
+    return {**EMPTY, **s, "pending": set(s.get("pending", []))}
+
+
+def save_state(state):
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({**state, "pending": sorted(state["pending"])}, f)
+    os.replace(tmp, STATE)
+
+
+def note(msg):
+    print("drewcmail: " + msg, flush=True)
+
+
+def revision():
+    with notmuch2.Database() as db:
+        return db.revision().rev
+
+
+def tags_of_labels(g, label_ids):
+    """Gmail label ids → the tags lieer would give them here (for showing a conflict)"""
+    names = [g.remote.labels.get(lid, lid) for lid in label_ids]
+    names = [n for n in names if n not in g.remote.ignore_labels]
+    return sorted(g.local.translate_labels.get(n, n) for n in names)
+
+
+def synced_labels(g, label_ids):
+    """the labels lieer syncs, as tags: Gmail's label ids translated, minus what it ignores (as Remote.update does)"""
+    out = set()
+    for lid in label_ids or []:
+        name = g.remote.labels.get(lid)
+        if name is None or name in g.remote.ignore_labels:
+            continue
+        name = g.local.translate_labels.get(name, name)
+        if g.local.config.replace_slash_with_dot:
+            name = name.replace("/", ".")
+        out.add(name)
+    return out - g.remote.read_only_tags
+
+
+def synced_tags(g, nmsg):
+    return set(nmsg.tags) - g.local.ignore_labels - g.remote.read_only_tags
+
+
+def differs(g, nmsg, label_ids):
+    """would a push change anything — do the two sides differ in what lieer syncs (not `new`, `attachment`, …)?"""
+    return synced_tags(g, nmsg) != synced_labels(g, label_ids)
+
+
+def ours_now(g, st, gid, label_ids):
+    """Gmail still has what our last push left (by the labels that sync: Gmail's own category labels may change)"""
+    left = st["ours"].get(gid)
+    return left is not None and synced_labels(g, label_ids) == synced_labels(g, left)
+
+
+_g = None          # the running Gmailieer (for label names in update())
+_state = None      # the state while a push or pull runs
+_reviewed = set()  # pushed, or found equal: no longer pending
+
+_update = remote.Remote.update
+
+
+def update(self, gmsg, nmsg, last_hist, force):
+    """one message of a push: push it, unless Gmail changed it too (then a conflict) or it is one"""
+    gid = gmsg.get("id")
+    st = _state
+    if st is None or not gid:
+        return _update(self, gmsg, nmsg, last_hist, force)
+    if gid in st["conflicts"]:
+        if st["resolve"].get(gid) != "local":
+            note("push: %s is a conflict, waiting for the user" % gid)
+            return None  # waits for the user's choice (all_updated is left alone: lastmod may move on)
+        force = True  # the user chose ours
+    before = self.all_updated
+    self.all_updated = True
+    action = _update(self, gmsg, nmsg, last_hist, force)
+    refused = not self.all_updated
+    self.all_updated = before
+    if refused:
+        if ours_now(_g, st, gid, gmsg.get("labelIds", [])):
+            # Gmail is as our last push left it: the history moved only because of us
+            note("push: %s changed in Gmail only by our last push: pushing" % gid)
+            self.all_updated = True
+            action = _update(self, gmsg, nmsg, last_hist, True)
+            refused = not self.all_updated
+            self.all_updated = before and not refused
+        else:
+            # changed in Gmail too: ask, do not overwrite
+            note("push: %s changed here and in Gmail: conflict" % gid)
+            st["conflicts"][gid] = {"id": nmsg.messageid, "here": sorted(nmsg.tags),
+                                    "gmail": tags_of_labels(_g, gmsg.get("labelIds", []))}
+            st["pending"].add(gid)
+            return None
+    if not refused:
+        _reviewed.add(gid)
+        if gid in st["conflicts"] and st["resolve"].get(gid) == "local":
+            note("push: %s: the user chose ours" % gid)
+            del st["conflicts"][gid]
+            st["resolve"].pop(gid, None)
+    return action
+
+
+remote.Remote.update = update
+
+_push_changes2 = remote.Remote.push_changes
+
+
+def push_changes_recording(self, actions, cb):
+    """remember the labels each push leaves (Gmail's reply to modify carries them, not a history id)"""
+    def cb2(resp):
+        if _state is not None and isinstance(resp, dict) and resp.get("id"):
+            _state["ours"][resp["id"]] = sorted(resp.get("labelIds", []))
+        cb(resp)
+    return _push_changes2(self, actions, cb2)
+
+
+remote.Remote.push_changes = push_changes_recording
+
+_push = Gmailieer.push
+
+
+def push(self, args, setup=False):
+    global _g, _state
+    rev = revision()  # what this push reads: every local change up to here reaches it
+    if not setup:
+        self.setup(args, args.dry_run, True)
+        self.force = args.force
+        self.limit = args.limit
+        self.remote.get_labels()
+        setup = True
+    _g = self
+    _state = load_state() or {**EMPTY, "pending": set()}
+    _reviewed.clear()
+    try:
+        result = _push(self, args, setup)
+        # chosen "ours" but outside this push's range (lieer reviews only what changed since its last push):
+        # push those explicitly
+        left = [gid for gid, how in _state["resolve"].items() if how == "local" and gid in _state["conflicts"]]
+        if left and not getattr(self, "dry_run", False):
+            got = []
+            self.remote.get_messages(left, lambda ms: got.extend(ms), "minimal")
+            actions = []
+            with notmuch2.Database() as db:
+                for gmsg in got:
+                    try:
+                        nmsg = db.get(os.path.join(self.local.md, self.local.gids[gmsg["id"]]))
+                    except (KeyError, LookupError):
+                        continue
+                    a = self.remote.update(gmsg, nmsg, self.local.state.last_historyId, True)
+                    if a:
+                        actions.append(a)
+                    else:  # already equal: nothing to push, no longer a conflict
+                        _state["conflicts"].pop(gmsg["id"], None)
+                        _state["resolve"].pop(gmsg["id"], None)
+            if actions:
+                note("push: %d message(s) the user chose to keep as ours: pushing" % len(actions))
+                self.remote.push_changes(actions, lambda resp: None)
+    finally:
+        st, _state = _state, None
+    if not getattr(self, "dry_run", False):
+        st["pending"] = st["pending"] - _reviewed
+        st["synced_rev"] = max(st["synced_rev"], rev)
+        save_state(st)
+    return result
+
+
+Gmailieer.push = push
+
+# the pull: skip messages with unpushed local changes; a Gmail change to one of them is a conflict
+_skip = set()
+_update_tags = local.Local.update_tags
+
+
+def update_tags(self, m, fname, db):
+    gid = m.get("id")
+    st = _state
+    if st is not None and gid in st["conflicts"] and st["resolve"].get(gid) == "remote":
+        note("pull: %s: the user chose Gmail's" % gid)
+        del st["conflicts"][gid]
+        st["resolve"].pop(gid, None)
+        st["pending"].discard(gid)
+        return _update_tags(self, m, fname, db)  # the user chose Gmail's
+    if gid in _skip:
+        if st is not None and gid not in st["conflicts"] and not ours_now(_g, st, gid, m.get("labelIds", [])):
+            path = fname or os.path.join(self.md, self.gids[gid])
+            try:
+                nmsg = db.get(path)
+            except (LookupError, KeyError):
+                return False
+            if differs(_g, nmsg, m.get("labelIds", [])):
+                # changed here (not pushed yet) and in Gmail, differently: ask
+                note("pull: %s changed here and in Gmail: conflict" % gid)
+                st["conflicts"][gid] = {"id": nmsg.messageid, "here": sorted(nmsg.tags), "gmail": tags_of_labels(_g, m.get("labelIds", []))}
+        return False  # kept as it is here (and when both sides agree, there is nothing to choose)
+    return _update_tags(self, m, fname, db)
+
+
+local.Local.update_tags = update_tags
+
+_pull = Gmailieer.pull
+
+
+def pull(self, args, setup=False):
+    global _g, _state
+    if not setup:
+        # lieer's setup is what changes into the repository (gmi -C): do it first, then read our state there
+        self.setup(args, args.dry_run, True)
+        self.list_labels = args.list_labels
+        self.force = args.force
+        self.limit = args.limit
+        self.resume = args.resume
+        self.remote.get_labels()
+        setup = True
+    _g = self
+    state = load_state()
+    if state is None:
+        # no record yet: nothing is known to be pending, and from here on changes are tracked
+        result = _pull(self, args, setup)
+        if not getattr(self, "dry_run", False):
+            save_state({**EMPTY, "pending": set(), "synced_rev": revision()})
+        return result
+    with notmuch2.Database() as db:
+        changed = [db.get(m.path) for m in db.messages(
+            "path:%s/** and lastmod:%d.." % (self.local.nm_relative, state["synced_rev"] + 1))]
+        _, gids = self.local.messages_to_gids(changed)
+    local_changes = set(gids)
+    _skip.clear()
+    _skip.update(state["pending"] | local_changes)
+    _state = state
+    try:
+        result = _pull(self, args, setup)
+        # chosen "Gmail's" but not in this pull's history: fetch those and take Gmail's labels; and a conflict
+        # whose two sides agree by now (changed the same way, or by hand) is no longer one
+        open_ = list(state["conflicts"])
+        if open_ and not getattr(self, "dry_run", False):
+            got = []
+            self.remote.get_messages(open_, lambda ms: got.extend(ms), "minimal")
+            with notmuch2.Database(mode=notmuch2.Database.MODE.READ_WRITE) as db:
+                for m in got:
+                    gid = m.get("id")
+                    if state["resolve"].get(gid) == "remote":
+                        update_tags(self.local, m, None, db)
+                        continue
+                    try:
+                        nmsg = db.get(os.path.join(self.local.md, self.local.gids[gid]))
+                    except (KeyError, LookupError):
+                        continue
+                    if not differs(self, nmsg, m.get("labelIds", [])):
+                        note("pull: %s: both sides agree now — no longer a conflict" % gid)
+                        state["conflicts"].pop(gid, None)
+                        state["resolve"].pop(gid, None)
+    finally:
+        _state = None
+    if not getattr(self, "dry_run", False):
+        # what this pull wrote is in sync with Gmail; what it skipped stays pending by id. Our pushes before
+        # this pull are in its history now: `ours` is only needed for pushes after it
+        state["pending"] = state["pending"] | local_changes
+        state["ours"] = {}
+        state["synced_rev"] = revision()
+        save_state(state)
+    return result
+
+
+Gmailieer.pull = pull
+
+# ---- 3. a parent without a Subject -------------------------------------------------------
+
+_send = Gmailieer.send
+_header = notmuch2.Message.header
+
+
+def header_or_empty(self, name):
+    try:
+        return _header(self, name)
+    except LookupError:
+        return ""
+
+
+def send(self, args):
+    notmuch2.Message.header = header_or_empty
+    try:
+        return _send(self, args)
+    finally:
+        notmuch2.Message.header = _header
+
+
+Gmailieer.send = send
 
 if __name__ == "__main__":
     Gmailieer().main()

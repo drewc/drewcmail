@@ -1,4 +1,4 @@
-import { promises as fs, existsSync } from 'node:fs'
+import { promises as fs, existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { createHash, randomBytes } from 'node:crypto'
 import { exec, ExecError } from './exec.ts'
@@ -205,6 +205,14 @@ function parseClient(json?: string): Client {
   return { id: inner.client_id, secret: inner.client_secret }
 }
 
+/** the OAuth client an account was last signed in with (its .credentials.gmailieer.json), if any */
+function savedClient(email: string): Client | undefined {
+  try {
+    const c = JSON.parse(readFileSync(path.join(repo(email), CREDENTIALS), 'utf8'))
+    return c.client_id && c.client_secret ? { id: c.client_id, secret: c.client_secret } : undefined
+  } catch { return undefined }
+}
+
 /** step 1: the Google consent URL. `redirect` is where Google sends the browser back to — the web app */
 export function start(email: string, redirect: string, clientJson?: string) {
   repo(email)
@@ -216,7 +224,8 @@ export function start(email: string, redirect: string, clientJson?: string) {
 
   const state = b64url(randomBytes(24))
   const verifier = b64url(randomBytes(48))
-  const client = parseClient(clientJson)
+  // signing in again: no pasted client → the account's own, saved with its last sign-in (lieer's shared one is deleted)
+  const client = clientJson?.trim() ? parseClient(clientJson) : savedClient(email) ?? DEFAULT_CLIENT
   pending.set(state, { email: email.toLowerCase(), verifier, redirect: url.href, client, expires: now + 15 * 60_000 })
   const auth = new URL(AUTH_URI)
   auth.search = new URLSearchParams({
@@ -280,4 +289,54 @@ export async function finish(returned: string, onReady: (email: string) => void)
   status.set(p.email, { syncing: true })
   onReady(p.email)
   return { email: p.email }
+}
+
+// ---- conflicts ------------------------------------------------------------------------------
+// container/gmi keeps .drewcmail-sync.json in each repository: a message changed both here and in Gmail
+// between syncs is a conflict — neither pushed nor pulled until the user chooses (the app asks).
+
+const SYNC_STATE = '.drewcmail-sync.json'
+type SyncState = { conflicts?: Record<string, { id: string; here: string[]; gmail: string[] }>; resolve?: Record<string, 'local' | 'remote'> }
+
+async function readSyncState(email: string): Promise<SyncState & Record<string, unknown>> {
+  try { return JSON.parse(await fs.readFile(path.join(repo(email), SYNC_STATE), 'utf8')) } catch { return {} }
+}
+
+export type Conflict = { email: string; gid: string; id: string; subject: string; from: string; here: string[]; gmail: string[]; chosen?: 'here' | 'gmail' }
+
+/** every account's unresolved conflicts, with the message's subject and sender */
+export async function conflicts(): Promise<Conflict[]> {
+  const out: Conflict[] = []
+  for (const a of await accounts()) {
+    const st = await readSyncState(a.email)
+    for (const [gid, c] of Object.entries(st.conflicts ?? {})) {
+      const [t] = await notmuch.search(notmuch.idQuery(c.id), { limit: 1 }).catch(() => []) as { subject?: string; authors?: string }[]
+      const how = st.resolve?.[gid]
+      out.push({ email: a.email, gid, id: c.id, subject: t?.subject ?? '(not found)', from: t?.authors ?? '', here: c.here, gmail: c.gmail,
+        ...(how ? { chosen: how === 'local' ? 'here' as const : 'gmail' as const } : {}) })
+    }
+  }
+  return out
+}
+
+export async function conflictCount() {
+  let n = 0
+  for (const a of await accounts()) {
+    const st = await readSyncState(a.email)
+    n += Object.keys(st.conflicts ?? {}).filter(gid => !st.resolve?.[gid]).length
+  }
+  return n
+}
+
+/** the user's choice — carried out by the next sync (gmi's push forces ours, its pull takes Gmail's) */
+export async function resolve(email: string, gids: string[] | 'all', keep: 'here' | 'gmail') {
+  const file = path.join(repo(email), SYNC_STATE)
+  const st = await readSyncState(email)
+  const conflicts = st.conflicts ?? {}
+  const resolve = { ...(st.resolve ?? {}) }
+  for (const gid of gids === 'all' ? Object.keys(conflicts) : gids) if (conflicts[gid]) resolve[gid] = keep === 'here' ? 'local' : 'remote'
+  const tmp = `${file}.tmp`
+  await fs.writeFile(tmp, JSON.stringify({ ...st, resolve }))
+  await fs.rename(tmp, file)
+  return Object.keys(resolve).length
 }

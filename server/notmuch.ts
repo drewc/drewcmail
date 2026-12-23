@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { exec } from './exec.ts'
 
 /**
@@ -68,6 +69,19 @@ export function messageRaw(messageId: string) {
   return exec(NOTMUCH, ['show', '--format=raw', '--', idQuery(messageId)])
 }
 
+export type Address = { name: string; address: string; count: number }
+
+/** the distinct senders or recipients of the mail matching query, with how many messages each */
+export function addresses(output: 'sender' | 'recipients', query: string) {
+  return json<Address[]>(['address', '--format=json', `--output=${output}`, '--output=count', '--deduplicate=address', '--', query])
+}
+
+/** the message's files (a message can be in several folders) */
+export async function messageFiles(messageId: string) {
+  const out = await exec(NOTMUCH, ['search', '--output=files', '--exclude=false', '--', idQuery(messageId)])
+  return out.toString('utf8').split('\n').filter(Boolean)
+}
+
 export function reply(messageId: string, replyTo: 'all' | 'sender' = 'all') {
   return json<unknown>(['reply', ...FORMAT, `--reply-to=${replyTo}`, '--', idQuery(messageId)])
 }
@@ -84,6 +98,58 @@ export async function tag(query: string, add: string[] = [], remove: string[] = 
   if (!query) throw new BadRequest('empty query')
   if (!add.length && !remove.length) return
   await exec(NOTMUCH, ['tag', ...add.map(t => `+${t}`), ...remove.map(t => `-${t}`), '--', query])
+}
+
+// ---- undo ------------------------------------------------------------------------------
+
+/** the ids of the messages matching — every one, as `notmuch tag` sees them (search.exclude_tags do not apply) */
+async function messageIds(query: string) {
+  return json<string[]>(['search', '--format=json', '--output=messages', '--exclude=false', '--', query])
+}
+
+/** a tag as a query term (tags have no `"`: checkTags) */
+const tagTerm = (t: string) => `tag:"${t}"`
+
+/** which messages gained (`added`) or lost a tag — exactly those, so undoing touches nothing else */
+type Change = { tag: string; added: boolean; ids: string[] }
+const undos = new Map<string, { at: number; changes: Change[] }>()
+const UNDO_KEEP = 30, UNDO_FOR = 60 * 60 * 1000
+
+/**
+ * tag(), remembering what it changed: returns an `undo` token for undo() (none when
+ * nothing changed) and how many messages changed. Kept in memory: the last 30, for an hour.
+ */
+export async function tagUndoable(query: string, add: string[] = [], remove: string[] = []) {
+  checkTags([...add, ...remove])
+  if (!query) throw new BadRequest('empty query')
+  const changes: Change[] = []
+  for (const t of add) changes.push({ tag: t, added: true, ids: await messageIds(`(${query}) and not ${tagTerm(t)}`) })
+  for (const t of remove) changes.push({ tag: t, added: false, ids: await messageIds(`(${query}) and ${tagTerm(t)}`) })
+  await tag(query, add, remove)
+  const done = changes.filter(c => c.ids.length)
+  const changed = new Set(done.flatMap(c => c.ids)).size
+  if (!changed) return { changed }
+  const now = Date.now()
+  for (const [k, u] of undos) if (now - u.at > UNDO_FOR) undos.delete(k)
+  while (undos.size >= UNDO_KEEP) undos.delete(undos.keys().next().value!)
+  const token = randomUUID()
+  undos.set(token, { at: now, changes: done })
+  return { changed, undo: token }
+}
+
+/** put back what a tagUndoable() changed — those messages only, in batches of id: queries */
+export async function undo(token: string) {
+  const u = undos.get(token)
+  if (!u) throw new BadRequest('nothing to undo (it was undone already, or is too old)')
+  undos.delete(token)
+  // last change first, so a tag both added and removed ends as it started
+  for (const c of [...u.changes].reverse()) {
+    for (let i = 0; i < c.ids.length; i += 200) {
+      const q = c.ids.slice(i, i + 200).map(idQuery).join(' or ')
+      await tag(q, c.added ? [] : [c.tag], c.added ? [c.tag] : [])
+    }
+  }
+  return { restored: new Set(u.changes.flatMap(c => c.ids)).size }
 }
 
 export function indexNew() {

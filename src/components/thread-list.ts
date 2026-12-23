@@ -2,9 +2,10 @@ import { html } from 'lit'
 import { customElement, property, state } from 'lit/decorators.js'
 import { repeat } from 'lit/directives/repeat.js'
 import { BaseElement, fa } from './base.ts'
+import './attachments-hover.ts'
 import { api, threadQuery } from '../api.ts'
-import { HIDDEN_TAGS, shortDate } from '../format.ts'
-import type { ThreadSummary } from '../types.ts'
+import { addressOf, HIDDEN_TAGS, shortDate, tagChangeText } from '../format.ts'
+import type { Message, ThreadNode, ThreadSummary } from '../types.ts'
 
 /** tags that are a thread's state, set by the menu's own actions — not offered as labels */
 const STATE_TAGS = new Set([...HIDDEN_TAGS, 'deleted', 'spam', 'draft', 'drafts'])
@@ -19,8 +20,8 @@ export class ThreadList extends BaseElement {
   @property({ type: Boolean }) more = false
   @property() error = ''
   @property() q = ''
-  /** the right-click menu: where, and for which thread */
-  @state() private menu: { x: number; y: number; t: ThreadSummary } | null = null
+  /** the right-click menu: where, for which thread, and its sender's address (looked up when it opens) */
+  @state() private menu: { x: number; y: number; t: ThreadSummary; from?: string } | null = null
   /** the menu's "Labels…" panel: every label, those ticked, what the filter box says */
   @state() private labels: { x: number; y: number; t: ThreadSummary; all: string[]; on: Set<string>; filter: string } | null = null
 
@@ -54,6 +55,34 @@ export class ThreadList extends BaseElement {
     this.labels = null
     this.menu = { x: Math.min(e.clientX, innerWidth - 248), y: Math.max(8, Math.min(e.clientY, innerHeight - 392)), t }
     this.updateComplete.then(() => this.renderRoot.querySelector<HTMLElement>('[role=menuitem]')?.focus())
+    void this.lookUpSender(t)
+  }
+
+  /** the newest message's sender that is not one of our addresses — for "Delete all from" */
+  private async lookUpSender(t: ThreadSummary) {
+    try {
+      const [threads, ours] = await Promise.all([api.thread(t.thread), api.identities()])
+      const mine = new Set(ours.map(i => i.email.toLowerCase()))
+      const all = (nodes: ThreadNode[]): Message[] => nodes.flatMap(([m, replies]) => [m, ...all(replies)])
+      const from = threads.flatMap(all).sort((a, b) => b.timestamp - a.timestamp)
+        .map(m => addressOf(m.headers.From)).find(a => a && !mine.has(a))
+      if (from && this.menu?.t === t) this.menu = { ...this.menu, from }
+    } catch { /* no sender, no item */ }
+  }
+
+  /** one time, not a filter: every conversation from `from` to Trash (asks first, with the count) */
+  private async deleteAllFrom(e: Event, from: string) {
+    e.stopPropagation()
+    this.menu = null
+    const query = `from:"${from.replaceAll('"', '""')}" and not tag:deleted`
+    try {
+      const n = (await api.count([query]))[query] ?? 0
+      if (!n) { this.emit('toast', { text: `Nothing from ${from} to delete` }); return }
+      if (!confirm(`Move ${n} conversation${n === 1 ? '' : 's'} from ${from} to Trash?`)) return
+      const r = await api.tag(query, ['deleted'], ['inbox'])
+      this.emit('toast', { text: `Moved ${n} conversation${n === 1 ? '' : 's'} from ${from} to Trash`, undo: r.undo })
+      this.emit('changed')
+    } catch (err) { this.emit('toast', { text: (err as Error).message }) }
   }
 
   updated(changed: Map<string, unknown>) {
@@ -65,7 +94,8 @@ export class ThreadList extends BaseElement {
     e.stopPropagation()
     this.menu = null
     try {
-      await api.tag(threadQuery(t.thread), add, remove)
+      const r = await api.tag(threadQuery(t.thread), add, remove)
+      this.emit('toast', { text: tagChangeText(add, remove), undo: r.undo })
       this.emit('changed')
     } catch (err) { this.emit('toast', { text: (err as Error).message }) }
   }
@@ -93,9 +123,8 @@ export class ThreadList extends BaseElement {
     this.labels = null
     if (!add.length && !remove.length) return
     try {
-      await api.tag(threadQuery(l.t.thread), add, remove)
-      const said = [add.length ? `added ${add.join(', ')}` : '', remove.length ? `removed ${remove.join(', ')}` : ''].filter(Boolean).join('; ')
-      this.emit('toast', { text: said[0].toUpperCase() + said.slice(1) })
+      const r = await api.tag(threadQuery(l.t.thread), add, remove)
+      this.emit('toast', { text: tagChangeText(add, remove), undo: r.undo })
       this.emit('changed')
     } catch (err) { this.emit('toast', { text: (err as Error).message }) }
   }
@@ -169,12 +198,13 @@ export class ThreadList extends BaseElement {
           </button>
           <span class="flex-1 truncate text-sm ${unread ? 'font-bold' : ''}">${t.authors}</span>
           ${t.total > 1 ? html`<span class="text-xs text-slate-500">${t.matched < t.total ? `${t.matched}/` : ''}${t.total}</span>` : ''}
-          ${t.tags.includes('attachment') ? html`<i class="${fa('paperclip')} text-xs text-slate-400"></i>` : ''}
           <span class="text-xs whitespace-nowrap ${unread ? 'font-bold text-sky-700 dark:text-sky-400' : 'text-slate-500'}" title=${t.date_relative}>${shortDate(t.timestamp)}</span>
         </div>
         <div class="mt-0.5 flex items-center gap-1.5 pl-5">
           <span class="truncate text-sm ${unread ? 'font-semibold' : 'text-slate-600 dark:text-slate-400'}">${t.subject || '(no subject)'}</span>
           ${labels.map(l => html`<span class="shrink-0 rounded bg-slate-200 px-1.5 text-[11px] text-slate-700 dark:bg-slate-700 dark:text-slate-300">${l}</span>`)}
+          <!-- on this line, not the first: the row's hover actions cover the first line's right end -->
+          ${t.tags.includes('attachment') ? html`<mail-attachments-hover class="ml-auto shrink-0" .thread=${t.thread}></mail-attachments-hover>` : ''}
         </div>
         <div class="absolute top-1.5 right-2 hidden gap-1 rounded-md bg-white/90 p-0.5 shadow-sm group-hover:flex dark:bg-slate-800/90">
           ${t.tags.includes('inbox') ? html`
@@ -210,6 +240,11 @@ export class ThreadList extends BaseElement {
         ${item(unread ? 'envelope-open' : 'envelope', unread ? 'Mark as read' : 'Mark as unread', tagging(unread ? [] : ['unread'], unread ? ['unread'] : []))}
         ${item('star', starred ? 'Remove star' : 'Star', tagging(starred ? [] : ['flagged'], starred ? ['flagged'] : []))}
         ${item('trash', 'Delete', tagging(['deleted'], ['inbox']))}
+        ${this.menu?.from ? html`
+          <button role="menuitem" title="Once — to do this to future mail too, use a filter" @click=${(e: Event) => this.deleteAllFrom(e, this.menu!.from!)}
+                  class="flex w-full items-center gap-3 px-3 py-1.5 text-left text-sm hover:bg-slate-100 focus:bg-slate-100 focus:outline-none dark:hover:bg-slate-700 dark:focus:bg-slate-700">
+            <i class="${fa('dumpster')} w-4 text-center text-slate-500"></i><span class="min-w-0 truncate">Delete all from ${this.menu.from}…</span>
+          </button>` : ''}
         ${spam
           ? item('circle-check', 'Not spam', tagging(['inbox'], ['spam']))
           : item('ban', 'Report spam', tagging(['spam'], ['inbox']))}

@@ -85,19 +85,19 @@ export async function save(input: FilterInput, apply = false) {
   if (i >= 0) all[i] = f
   else all.push(f)
   await store(all)
-  return { filter: f, applied: apply ? await tagMatching(f) : undefined }
+  return { filter: f, ...(apply ? await tagMatching(f) : {}) }
 }
 
 /** run a filter once, on the mail matching it now — it is not saved (a saved one: pass it as is) */
 export async function applyOnce(input: FilterInput) {
-  return { applied: await tagMatching(await check(input)) }
+  return tagMatching(await check(input))
 }
 
-/** tag the mail matching the filter now; how many messages that was */
+/** tag the mail matching the filter now: how many messages that was, and an undo token for the tagging */
 async function tagMatching(f: Filter) {
   const applied = await notmuch.count(f.query, 'messages')
-  await notmuch.tag(`(${f.query})`, f.add, f.remove)
-  return applied
+  const { undo } = await notmuch.tagUndoable(`(${f.query})`, f.add, f.remove)
+  return { applied, undo }
 }
 
 export async function remove(id: string) {
