@@ -44,8 +44,20 @@ wait_idle() {
   "$BUN" "$ROOT/test/activity.ts" "$API" --wait
 }
 
+# since 2026-12-23 the live mail runs on ekube (deploy/ekube/); this data is its backup copy
+backup_guard() {
+  m="$HOME/.local/share/drewcmail/BACKUP-OF-EKUBE"
+  if [ -e "$m" ]; then
+    echo "refusing: $HOME/.local/share/drewcmail is the backup of drewcmail on ekube (see $m)." >&2
+    echo "A dev pod on it would sync the same Gmail and Proton accounts twice. Use the sandbox, or point" >&2
+    echo "MAIL_DIR/CONFIG_DIR at other data and run container/dev.sh." >&2
+    exit 1
+  fi
+}
+
 case "${1:-}" in
   start)
+    backup_guard
     if running; then echo "$POD is running already (restart to restart it)"; exit 0; fi
     nohup sh "$ROOT/container/dev.sh" > /dev/null 2>&1 &
     wait_up "starting $POD"
@@ -56,6 +68,7 @@ case "${1:-}" in
     sh "$ROOT/container/dev.sh" stop > /dev/null && echo "$POD stopped"
     ;;
   restart)
+    backup_guard
     running || { echo "$POD is not running: start it"; exit 1; }
     wait_idle "${2:-}"
     # recreated, not `podman pod restart`: a restarted container keeps the image it was made from, and

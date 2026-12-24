@@ -1,0 +1,11 @@
+[Unit]
+Description=drewcmail backup to gimmy
+After=drewcmail.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/drewcmail-backup.sh
+Nice=10
+IOSchedulingClass=idle
+# past 2G the kernel reclaims this run's page cache first, not the other services'
+MemoryHigh=2G

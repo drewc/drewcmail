@@ -1,0 +1,38 @@
+#!/bin/sh
+# drewcmail on ekube: the user's live mail since 2026-12-23 (deploy/ekube/). Run from gimmy.
+#   status     the service, its last sync and what it runs now
+#   activity   what the server runs now (GET /api/activity)
+#   wait       until it runs no lieer push or pull (a restart throws one away; a big one takes hours)
+#   logs [N]   the container's last N log lines (default 50)
+#   deploy     make check, build the image here, load it on ekube, wait until idle, restart the service
+#   notmuch …  run notmuch in the container, read only by convention (search/show/count/address)
+#   api PATH   GET an /api path (read only)
+set -eu
+HOST=${DREWCMAIL_HOST:-ekube.lan}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+on() { ssh -o BatchMode=yes "$HOST" "$@"; }
+api() { on "curl -sf http://127.0.0.1:5096$1"; }
+
+busy() {  # true while a lieer push or pull runs
+  api /api/activity | grep -qE '"what":"Gmail (push|pull)'
+}
+
+case "${1:-status}" in
+  status)
+    on 'systemctl --user is-active drewcmail; systemctl --user list-timers drewcmail-backup.timer --no-pager | sed -n 2p'
+    api /api/activity; echo ;;
+  activity) api /api/activity; echo ;;
+  wait)
+    while busy; do sleep 15; done; echo "idle" ;;
+  logs) on "podman logs --tail ${2:-50} drewcmail 2>&1" ;;
+  deploy)
+    (cd "$ROOT" && pnpm check && pnpm podman:build)
+    podman save localhost/drewcmail:latest | on 'podman load' | tail -1
+    if busy; then echo "waiting for the running Gmail push/pull to finish…"; while busy; do sleep 15; done; fi
+    on 'systemctl --user restart drewcmail'
+    for i in $(seq 1 40); do api /api/activity > /dev/null 2>&1 && { echo "drewcmail restarted on $HOST"; exit 0; }; sleep 3; done
+    echo "drewcmail did not answer after the restart: $0 logs" >&2; exit 1 ;;
+  notmuch) shift; on "podman exec drewcmail notmuch $(printf "'%s' " "$@")" ;;
+  api) api "$2"; echo ;;
+  *) sed -n '2,10p' "$0"; exit 1 ;;
+esac

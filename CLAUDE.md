@@ -7,19 +7,20 @@ code changes (layout, events, data/tags, rules learned the hard way, testing). T
 specific to working here with Claude Code.
 
 - Testing is described in test/README.md. Use the Makefiles (AGENTS.md → Commands, Testing): `make check` after every change; `make -C test …` for anything
-  that writes — tags, sends, syncs. The dev pod's data (`~/.local/share/drewcmail-dev`, `~/.config/drewcmail-dev`) and
-  the live container's (`~/.local/share/drewcmail`) are the user's **real mail** with Gmail connected (any tag change
-  is pushed 5 s later; see AGENTS.md → Testing for the time it went wrong): read from them (`curl` GETs on 127.0.0.1:8026, `podman exec … notmuch search/show`), never write
-  to them, and don't open threads in their UI (opening marks them read).
+  that writes — tags, sends, syncs. **The live mail runs on ekube** since 2026-12-23 (`drewcmail.service`, data
+  `~/drewcmail` there; AGENTS.md → Direction → Deployment): the user's **real mail** with Gmail connected (any tag change
+  is pushed 5 s later; see AGENTS.md → Testing for the time it went wrong). Read from it with `bin/drewcmail-ekube notmuch
+  search|show|count …` and `bin/drewcmail-ekube api /api/…` (GETs); never write to it, and don't open threads in its UI
+  (opening marks them read). Mail the user asks to send goes through `ssh ekube.lan curl … 127.0.0.1:5096/api/send`.
+  gimmy's `~/.local/share/drewcmail` and `~/.config/drewcmail` (= `*-dev`) are its hourly **backup**: never run anything on them.
 - Features that need real Gmail are tried on the **test instance** (`bin/drewcmail-test`, :8030, the user's test
-  Gmail account), never on the dev pod. Its sign-in is a secret in `~/.local/share/drewcmail-test`: don't print it.
-- The dev pod is the user's production mail: `bin/drewcmail-dev status` to look; never `stop`, `restart` or
-  `start` it (or run `container/dev.sh`, which replaces it) without being asked.
-- **Before saving anything under `server/`**: `make dev-activity`. The dev pod restarts its server on every save there,
-  which kills a running lieer push or pull — it starts over, and a big one takes hours (this happened: three saves
-  restarted a 22-hour catch-up pull). If one is running, write and test the change in a git worktree with its own
-  sandbox (`make -C test up PORT=8097 CDP_PORT=9334` there), and copy it over after `make dev-wait-idle` (fine in the background).
-  `src/`, `test/`, docs and Makefiles don't restart it.
+  Gmail account), never on the live mail. Its sign-in is a secret in `~/.local/share/drewcmail-test`: don't print it.
+- The ekube service is the user's production mail: `bin/drewcmail-ekube status` to look; never restart or `deploy` it
+  without being asked. A restart throws away a running lieer push or pull — it starts over, and a big one takes hours
+  (this happened on the old dev pod: three saves restarted a 22-hour catch-up pull) — so `deploy` waits for idle first.
+  Saving under `server/` no longer touches it (it runs its image); changes reach it only by `deploy`.
+- The gimmy dev pod (`bin/drewcmail-dev`) refuses to start while `~/.local/share/drewcmail/BACKUP-OF-EKUBE` exists: run
+  it only on other data (`MAIL_DIR`/`CONFIG_DIR` with `container/dev.sh`), never on the backup.
 - The sandbox server runs straight from the working tree but does not watch it: `make -C test restart` after a
   `server/` change, `make build` (or `make -C test up`) after a `src/` one. `make image` only for Containerfile/package
   changes. `make -C test down` when done.

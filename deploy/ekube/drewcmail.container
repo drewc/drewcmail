@@ -1,0 +1,27 @@
+# drewcmail on ekube: a rootless Quadlet (user drewc, linger), behind Caddy's mail.lan:8443.
+# Installed from gimmy as described in AGENTS.md (Deployment). Data in ~/drewcmail/{mail,config} on ekube;
+# drewcmail-backup.timer copies it to gimmy.
+[Unit]
+Description=drewcmail — notmuch web mail client
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=localhost/drewcmail:latest
+ContainerName=drewcmail
+UserNS=keep-id:uid=1000,gid=1000
+# loopback only: Caddy (mail.lan:8443, basic auth, LAN + NetBird) is the way in
+PublishPort=127.0.0.1:5096:8025
+Volume=%h/drewcmail/mail:/mail:Z
+Volume=%h/drewcmail/config:/config:Z
+Environment=SYNC_INTERVAL=300
+Environment=TZ=America/Vancouver
+
+[Service]
+Restart=on-failure
+RestartSec=10
+# a first `notmuch new` on a big mailbox takes a while
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target

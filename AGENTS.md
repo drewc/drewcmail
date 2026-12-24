@@ -18,14 +18,20 @@ And (2026-12-10): a **multi-user, multi-instance, mirrored cloud application** �
 user, and the user's **master config is the leader** the instances follow; the user chooses where that master
 config lives. Not built yet: today one instance, one user, config in `/config`.
 
-**Deployment now** (2026-12-10): `https://mail.lan:8443` → Caddy on ekube (`tls internal`; LAN 10.42.0.0/23 and
-NetBird 100.66.0.0/16 only; Basic auth `drewc`, the password in kp: `drewcmail/mail-lan-password`) → gimmy's NetBird address
-`100.66.220.23:8027` (`deploy/`, `make proxy-install`: systemd-socket-proxyd, NetBird peers only) → the dev pod's
-server (127.0.0.1:8026). `mail.lan` (router DNS → ekube) is where IMAP/SMTP will be served later. **`mail.drewc.ca`
-is not public, by the owner's choice, until drewcmail has its own sign-in.** NetBird clients off the LAN have no DNS
-for mail.lan. Router DNS and ekube's Caddyfile belong to the homelab project
-(`~/src/homelab`): changes there go through it. The dev pod's server serves `dist/`: `make build` updates what
-mail.drewc.ca shows.
+**Deployment now** (2026-12-23): `https://mail.lan:8443` → Caddy on ekube (`tls internal`; LAN 10.42.0.0/23 and
+NetBird 100.66.0.0/16 only; Basic auth `drewc`, the password in kp: `drewcmail/mail-lan-password`) → **`drewcmail.service`
+on ekube**, a rootless Quadlet (`deploy/ekube/drewcmail.container`, user `drewc`, linger) on `127.0.0.1:5096`, running the
+image `localhost/drewcmail` (the committed tree as built, not a bind-mounted source). Its data, the user's **real mail**:
+`~/drewcmail/{mail,config}` on ekube. `drewcmail-backup.timer` (hourly, `deploy/ekube/drewcmail-backup.sh`) takes a
+`notmuch dump` (`/config/notmuch-tags.dump.gz`) and rsyncs both to gimmy's `~/.local/share/drewcmail/mail` and
+`~/.config/drewcmail` (`--delete`, with `--max-delete` as a guard); `BACKUP-OF-EKUBE` there marks it, and `bin/drewcmail-dev`
+refuses to start on it (a second instance would sync the same Gmail/Proton accounts). Look and ship with
+`bin/drewcmail-ekube status|activity|wait|logs|notmuch …|api PATH|deploy` — `deploy` = check + image + load on ekube +
+wait for no lieer push/pull + restart. Until 2026-12-23 it was the dev pod on gimmy behind a NetBird socket proxy
+(`deploy/drewcmail-proxy.*`, now disabled). `mail.lan` (router DNS → ekube) is where IMAP/SMTP will be served later.
+**`mail.drewc.ca` is not public, by the owner's choice, until drewcmail has its own sign-in.** NetBird clients off the
+LAN have no DNS for mail.lan. Router DNS and ekube's Caddyfile belong to the homelab project (`~/src/homelab`): changes
+there go through it (homelab's AGENTS.md lists the service too).
 
 ## Commands
 
@@ -47,7 +53,8 @@ mail.drewc.ca shows.
 | `make push` | `git push origin main` with `SSH_AUTH_SOCK` defaulted to the user's agent socket |
 | `make sandbox` = `make -C test up` | the throwaway test server — see Testing |
 | `bin/drewcmail-test start\|stop\|restart\|build\|status\|logs\|sh\|seed EMAIL\|reset` | a persistent **test** instance (container `drewcmail-test`, :8030, `~/.local/share/drewcmail-test`, `~/.config/drewcmail-test`) running this tree, for a real test Gmail account; `seed` imports `test/fixtures.ts` into it through the Gmail API (`test/gmail-seed.ts`, with the app's saved refresh token) |
-| `bin/drewcmail-dev start\|stop\|restart\|compile\|status\|logs\|wait` | the dev pod as the user's **production mail**: `start` refuses if it runs (`dev.sh` would replace it mid-sync); `stop`/`restart` wait for no lieer push/pull (`--now` skips); `restart` recreates the pod (a restarted container keeps its old image); `compile` = `pnpm check` + image |
+| `bin/drewcmail-ekube status\|activity\|wait\|logs\|notmuch\|api\|deploy` | the **live mail on ekube** (see Direction → Deployment): look, read, and `deploy` a new image (waits for no lieer push/pull before the restart) |
+| `bin/drewcmail-dev start\|stop\|restart\|compile\|status\|logs\|wait` | the dev pod on gimmy (production mail until 2026-12-23; now refuses to start on the ekube backup in `~/.local/share/drewcmail`): `start` refuses if it runs (`dev.sh` would replace it mid-sync); `stop`/`restart` wait for no lieer push/pull (`--now` skips); `restart` recreates the pod (a restarted container keeps its old image); `compile` = `pnpm check` + image |
 
 The pnpm scripts underneath:
 
@@ -200,7 +207,8 @@ src/
     identities.ts   Send as: every From address with its name, the default, add an alias, remove
     proton.ts       Bridge on/off, sign-in steps, users (progress, split mode, remove), ports/security
 Makefile        the everyday commands (above); test/Makefile the sandbox
-deploy/         drewcmail-proxy.socket/.service: gimmy's NetBird address → the dev pod's server, for ekube's Caddy (see Direction)
+deploy/         ekube/: drewcmail.container (the live Quadlet), drewcmail-backup.{sh,service,timer} (→ gimmy); drewcmail-proxy.* (retired:
+                gimmy's NetBird address → the dev pod, for ekube's Caddy until 2026-12-23)
 test/           the sandbox (see Testing): Makefile, fixtures.ts (synthetic .eml + their tags), cdp.ts (drive a headless
                 Chromium: go/ev/click/press/shot), cdp/*.js (scripts for it), activity.ts (GET /api/activity, --wait),
                 fake-gmi (a lieer stand-in that logs and sleeps); .sandbox/ (git-ignored) holds its data and screenshots
